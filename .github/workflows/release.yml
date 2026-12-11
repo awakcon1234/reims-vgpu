@@ -74,6 +74,8 @@ concurrency:
 jobs:
   version:
     name: Version
+    # WSM's fork: upstream's releases are upstream's; WSM's runtime is wsm-runtime.yml's.
+    if: github.repository == 'steelbrain/reims-vgpu'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     outputs:

@@ -1,0 +1,176 @@
+# WSM's runtime: what WSM (https://github.com/awakcon1234/wsm) bundles to run macOS, built from this
+# repository's wsm branch and published as a release of this repository, tagged
+# wsm-runtime-<version> (the version is release.sh's: the commit's date in UTC and its short hash).
+#
+# The build is upstream's Windows x86-64 build (release.yml), as a user's install runs it:
+# scripts/install-ctl.sh in MSYS2's CLANG64, packed and checked by .github/release.sh into
+# reims-vgpu-<version>-windows-x86_64.zip. That archive is then laid out as WSM's folder takes it,
+# wsm-runtime-<version>-windows-x86_64.zip:
+#
+#   cache/cargo/bin/reims-ctl.exe, reims-util.exe   the runtime's owner and its OpenCore builder
+#   runtime/reims-ctl/qemu/current/                 QEMU with reims-vgpu, its DLLs and share/,
+#                                                   the programs stripped of debug information
+#   runtime/reims-ctl/prebuilt/                     empty: reims-ctl writes the option ROM and the
+#                                                   guest's kexts there from its own binary
+#   VERSION, THIRD-PARTY.txt, LICENSE, LICENSES/, third-party/   from the archive, as they are
+#
+# The release holds both archives and SHA256SUMS over them. WSM's release workflow downloads the
+# wsm-runtime archive by its tag and checks it against the SHA-256 it pins.
+#
+# Runs on a push to wsm that changes what is built (not the docs), and by hand on any branch; it
+# publishes only from wsm, and only where the tag is not there yet (a commit is built once).
+
+name: WSM runtime
+
+on:
+  push:
+    branches: [wsm]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'assets/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wsm-runtime-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build, windows-x86_64
+    runs-on: windows-2025
+    timeout-minutes: 330
+    defaults:
+      run:
+        shell: 'msys2 {0}'
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      commit: ${{ steps.version.outputs.commit }}
+      exists: ${{ steps.version.outputs.exists }}
+    env:
+      PLATFORM: windows-x86_64
+      # QEMU's subprojects from QEMU's mirrors on GitHub, as release.yml takes them.
+      GIT_CONFIG_COUNT: 1
+      GIT_CONFIG_KEY_0: url.https://github.com/qemu/.insteadOf
+      GIT_CONFIG_VALUE_0: https://gitlab.com/qemu-project/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          persist-credentials: false
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: CLANG64
+          path-type: inherit
+          update: true
+      - name: The version, and whether its release is there
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(.github/release.sh version)
+          exists=false
+          if [ -n "$(git ls-remote --tags --refs origin "refs/tags/wsm-runtime-$version")" ]; then exists=true; fi
+          echo "version $version of $(git rev-parse HEAD); release there already: $exists"
+          {
+            echo "version=$version"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "exists=$exists"
+          } >> "$GITHUB_OUTPUT"
+      - name: scripts/install-ctl.sh
+        if: steps.version.outputs.exists != 'true'
+        env:
+          REIMS_VGPU_VERSION: ${{ steps.version.outputs.version }}
+          REIMS_INSTALL_SKIP_HOST_CHECKS: '1'
+          XDG_DATA_HOME: ${{ runner.temp }}/stage/data
+          XDG_CACHE_HOME: ${{ runner.temp }}/stage/cache
+          CARGO_INSTALL_ROOT: ${{ runner.temp }}/stage/cargo
+        run: scripts/install-ctl.sh --yes
+      - name: Pack and check the archive
+        if: steps.version.outputs.exists != 'true'
+        id: pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          archive=$(.github/release.sh package "$PLATFORM" "$VERSION" "$RUNNER_TEMP/stage" "$RUNNER_TEMP/out")
+          .github/release.sh check "$archive" "$PLATFORM" "$VERSION"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      # The archive's tree, laid out as WSM's folder takes it (above), and zipped by Windows' tar.
+      - name: WSM's layout
+        if: steps.version.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCHIVE: ${{ steps.pack.outputs.archive }}
+        run: |
+          set -euo pipefail
+          work=$RUNNER_TEMP/wsm; rm -rf "$work"; mkdir -p "$work"
+          /c/Windows/System32/tar.exe -x -f "$(cygpath -w "$ARCHIVE")" -C "$(cygpath -w "$work")"
+          src=$work/reims-vgpu-$VERSION-$PLATFORM
+          name=wsm-runtime-$VERSION-$PLATFORM
+          dst=$work/$name
+          mkdir -p "$dst/cache/cargo/bin" "$dst/runtime/reims-ctl/qemu" "$dst/runtime/reims-ctl/prebuilt"
+          cp "$src/bin/reims-ctl.exe" "$src/bin/reims-util.exe" "$dst/cache/cargo/bin/"
+          cp -R "$src/qemu" "$dst/runtime/reims-ctl/qemu/current"
+          llvm-strip --strip-debug "$dst"/runtime/reims-ctl/qemu/current/bin/*.exe "$dst"/cache/cargo/bin/*.exe
+          for f in VERSION THIRD-PARTY.txt LICENSE LICENSES third-party; do cp -R "$src/$f" "$dst/"; done
+          # What WSM's packaging checks of QEMU (packaging/build-release.ps1), checked here first.
+          q=$dst/runtime/reims-ctl/qemu/current
+          for f in bin/qemu-system-x86_64.exe share/kvmvapic.bin share/efi-virtio.rom; do
+            [ -f "$q/$f" ] || { echo "::error::the runtime has no qemu/$f"; exit 1; }
+          done
+          for m in 'failed to forward startup IPI' 'Failed to enable nested virtualization'; do
+            grep -qaF "$m" "$q/bin/qemu-system-x86_64.exe" || { echo "::error::QEMU lacks WSM's WHPX fix '$m'"; exit 1; }
+          done
+          (cd "$dst" && find . -type f | sort | sed 's|^\./||' | head -n 60)
+          /c/Windows/System32/tar.exe -a -c -f "$(cygpath -w "$RUNNER_TEMP/out/$name.zip")" -C "$(cygpath -w "$work")" "$name"
+          ls -l "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.version.outputs.exists != 'true'
+        with:
+          name: wsm-runtime
+          path: ${{ runner.temp }}/out/*.zip
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    name: Publish
+    needs: build
+    if: needs.build.outputs.exists != 'true' && github.ref == 'refs/heads/wsm'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+      COMMIT: ${{ needs.build.outputs.commit }}
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wsm-runtime
+          path: dist
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          set -- *.zip
+          [ $# = 2 ] || { ls -l; echo "::error::$# archives, not 2"; exit 1; }
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish the release
+        working-directory: dist
+        run: |
+          tag=wsm-runtime-$VERSION
+          sum=$(grep " wsm-runtime-$VERSION-windows-x86_64.zip\$" SHA256SUMS | cut -d' ' -f1)
+          notes="WSM's macOS runtime (QEMU with reims-vgpu, reims-ctl, reims-util) for Windows x86-64, built from $COMMIT on the wsm branch.
+
+          - \`wsm-runtime-$VERSION-windows-x86_64.zip\`: laid out as WSM's folder takes it; WSM's release workflow pins its SHA-256, \`$sum\`.
+          - \`reims-vgpu-$VERSION-windows-x86_64.zip\`: the same build as reims-vgpu's own releases pack it.
+
+          Sources: this repository at $COMMIT, its vendor/qemu (https://github.com/awakcon1234/qemu-reims-vgpu) and metal2vulkan (https://github.com/awakcon1234/metal2vulkan) at the commits it pins."
+          gh release create "$tag" --target "$COMMIT" --title "WSM runtime $VERSION" --notes "$notes" -- *
+          gh release view "$tag" --json tagName,assets --jq '.tagName, (.assets[] | "\(.name) \(.size)")'
