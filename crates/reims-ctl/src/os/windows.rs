@@ -661,6 +661,17 @@ pub fn install_script(shell: &Path, script: &Path) -> Result<Command> {
     Ok(c)
 }
 
+/// Whether Windows runs on an arm64 CPU, where this x86-64 binary runs under its x64 emulation
+/// (`IsWow64Process2`'s native machine).
+pub fn native_arm64() -> bool {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+    const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+    let (mut process, mut native) = (0u16, 0u16);
+    // SAFETY: the current process's pseudo-handle and two u16s to fill.
+    let ok = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) };
+    ok != 0 && native == IMAGE_FILE_MACHINE_ARM64
+}
+
 /// Whether the Windows Hypervisor Platform answers that a hypervisor runs, as QEMU's WHPX asks it
 /// (`WHvGetCapability`, `WHvCapabilityCodeHypervisorPresent`); None where the platform's DLL,
 /// WinHvPlatform.dll, is missing, as it is until the feature is turned on. The DLL is loaded

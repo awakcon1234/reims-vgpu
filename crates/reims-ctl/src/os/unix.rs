@@ -323,6 +323,11 @@ pub fn install_script(_shell: &Path, script: &Path) -> Result<Command> {
 
 /// Both: the backend [`crate::qemu::sound_routing`] routes by the host's devices, DirectSound, is
 /// Windows's.
+/// Windows' arm64 question (os/windows.rs); an arm64 build answers it at compile time here.
+pub fn native_arm64() -> bool {
+    false
+}
+
 pub fn sound_devices() -> super::SoundDevices {
     super::SoundDevices {
         output: true,

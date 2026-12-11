@@ -302,7 +302,7 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
             &format!("memory-backend-ram,id=ram,size={mem},share=on"),
         ]);
     }
-    push(&["-accel", c.profile.accel(ctx.host), "-m", &mem]);
+    push(&["-accel", c.profile.accel_arg(ctx.host), "-m", &mem]);
     let mut cpu = format!(
         "{},kvm=on,vendor=GenuineIntel,+invtsc,vmware-cpuid-freq=on",
         q.cpu_model
