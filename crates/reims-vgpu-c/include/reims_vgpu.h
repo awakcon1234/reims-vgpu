@@ -180,6 +180,13 @@
 // The most displays a graphics device has (RvgGraphicsDeviceConfig's `display_count`).
 #define RVG_GRAPHICS_DISPLAYS_MAX 4
 
+// How many export targets a display takes (WSM; rvg_graphics_device_set_display_export_at).
+#define RVG_DISPLAY_EXPORT_SLOTS 4
+
+// The bind flags an export target's Direct3D 11 texture is made with at least (WSM):
+// `D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET`.
+#define RVG_DISPLAY_EXPORT_BIND_FLAGS 40
+
 // An x86-64 guest: the default, and what a host built before `guest_arch` serves.
 #define RVG_GUEST_ARCH_X86_64 0
 
@@ -1174,6 +1181,63 @@ RvgDisplayCoord rvg_graphics_device_cursor_position_at(const RvgGraphicsDevice *
 // # Safety
 // `device` is a live graphics device handle.
 uint64_t rvg_graphics_device_display_serial_at(const RvgGraphicsDevice *device, uint32_t display);
+
+// The LUID of the DXGI adapter the reads of the device's displays draw on (WSM), as Vulkan's
+// `deviceLUID` holds it, into the 8 bytes at `luid`: the adapter a host makes a display's export
+// targets on (rvg_graphics_device_set_display_export_at). RVG_ERR_UNSUPPORTED, with nothing
+// written, where the library knows none (off Windows) or refused the reads' draw;
+// RVG_ERR_INVALID_ARGUMENT for a NULL `luid`. The first call makes the reads' draw, as the first
+// read does. On any thread. Calls back: never.
+//
+// # Safety
+// `device` is NULL or a live graphics device handle; `luid` is NULL or holds 8 writable bytes.
+RvgStatus rvg_graphics_device_adapter_luid(const RvgGraphicsDevice *device, uint8_t *luid);
+
+// Display `display`'s export target `slot`, below RVG_DISPLAY_EXPORT_SLOTS (WSM): the BGRA8
+// (DXGI_FORMAT_B8G8R8A8_UNORM) Direct3D 11 texture of `width` x `height` that the NT handle
+// `handle` of this process shares, made on the adapter of rvg_graphics_device_adapter_luid with
+// D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE, no keyed mutex, and bind
+// flags `bind_flags` that hold RVG_DISPLAY_EXPORT_BIND_FLAGS; a NULL `handle` empties the slot.
+// The import borrows the handle: the host closes it when it likes. A read of the display that
+// exports into the slot (rvg_graphics_device_read_display_export_at) copies its frame into the
+// texture on the GPU. RVG_ERR_INVALID_ARGUMENT for a display at or past the device's count, a
+// slot at or past RVG_DISPLAY_EXPORT_SLOTS, a size of 0 or bind flags without those;
+// RVG_ERR_METAL where the library refuses the import (a texture on another adapter, of another
+// format), the slot then empty; RVG_ERR_UNSUPPORTED off Windows. Waits for a read of the display
+// under way. On any thread. Calls back: never.
+//
+// # Safety
+// `device` is NULL or a live graphics device handle; `handle` is NULL or an NT handle of this
+// process to a shared Direct3D 11 texture as above.
+RvgStatus rvg_graphics_device_set_display_export_at(RvgGraphicsDevice *device,
+                                                    uint32_t display,
+                                                    uint32_t slot,
+                                                    void *handle,
+                                                    uint32_t width,
+                                                    uint32_t height,
+                                                    uint32_t bind_flags);
+
+// rvg_graphics_device_read_display_at, and the frame also copied on the GPU into display
+// `display`'s export target `slot` (WSM; rvg_graphics_device_set_display_export_at): `*exported`
+// true once the texture holds the frame read, which is so when this returns, its memory handed
+// back to Direct3D 11; false where nothing was exported: no target in the slot, one of another
+// size than the read's or lost to a recovery of the GPU, a read with no draw (a display that
+// shows nothing), a copy the library refused. The host reads the texture after this returns,
+// and calls this with the slot again only once its own reads of it have completed on the GPU.
+// RVG_ERR_INVALID_ARGUMENT for a slot at or past RVG_DISPLAY_EXPORT_SLOTS, `*exported` false;
+// otherwise as rvg_graphics_device_read_display_at. Reads of one display run one at a time. On
+// any thread. Calls back: never.
+//
+// # Safety
+// As rvg_graphics_device_read_display_at's; `exported` is NULL or writable.
+RvgStatus rvg_graphics_device_read_display_export_at(RvgGraphicsDevice *device,
+                                                     uint32_t display,
+                                                     uint32_t slot,
+                                                     uint8_t *dst,
+                                                     size_t dst_length,
+                                                     uint32_t *width,
+                                                     uint32_t *height,
+                                                     bool *exported);
 
 // Whether a save asked now ([`rvg_graphics_device_snapshot_save`]) would pass the refusals
 // the guest's state answers, without stopping the device: for a host to refuse a save before it

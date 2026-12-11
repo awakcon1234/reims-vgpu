@@ -203,6 +203,7 @@ mod guest_drivers;
 mod nvidia;
 mod present;
 mod read;
+pub use read::{DISPLAY_EXPORT_BIND_FLAGS, DISPLAY_EXPORT_SLOTS};
 mod rt_window;
 mod sink;
 mod slow_answers;
@@ -1733,6 +1734,52 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
     /// number. Waits for nothing but a lock a present's show holds for a swap.
     pub fn display_serial_at(&self, display: u32) -> u64 {
         entry::run(|_| (self.reads.get(display as usize)).map_or(0, |read| read.serial()))
+    }
+
+    /// The LUID of the DXGI adapter the reads of the displays draw on (WSM; `read`'s module doc,
+    /// "Exports"), as Vulkan's `deviceLUID` holds it: the adapter a host makes a display's export
+    /// targets on. `None` where the platform knows none (off Windows) or refused the reads' draw.
+    pub fn adapter_luid(&self) -> Option<[u8; 8]> {
+        entry::run(|_| self.reads.first().and_then(|read| read.adapter_luid()))
+    }
+
+    /// Display `display`'s export target `slot` (WSM; `read`'s module doc, "Exports"): the BGRA8
+    /// Direct3D 11 texture of `width` x `height` on the reads' adapter ([`Self::adapter_luid`])
+    /// that the NT handle `handle` shares, made with at least
+    /// [`read::DISPLAY_EXPORT_BIND_FLAGS`]; `None` empties the slot. The import borrows the
+    /// handle. [`Error::InvalidArgument`] for a display at or past the device's count, a slot at
+    /// or past [`read::DISPLAY_EXPORT_SLOTS`], a size of 0 or bind flags without those;
+    /// [`Error::Metal`] where the platform refuses the import, the slot then empty. Waits for a
+    /// read of the display under way.
+    #[cfg(windows)]
+    pub fn set_display_export_at(
+        &self,
+        display: u32,
+        slot: u32,
+        target: Option<(std::os::windows::io::BorrowedHandle<'_>, u32, u32, u32)>,
+    ) -> Result<(), Error> {
+        entry::run(|_| match self.reads.get(display as usize) {
+            Some(read) => read.set_export(slot, target),
+            None => Err(Error::InvalidArgument),
+        })
+    }
+
+    /// [`Self::read_display_at`], and the frame copied on the GPU into display `display`'s export
+    /// target `slot` too (WSM): `Ok(true)` once it is there when this returns, `Ok(false)` where
+    /// nothing was exported (no target in the slot, one of another size than the read's or lost
+    /// to a recovery of the GPU, a read with no draw, a copy the platform refused), the read
+    /// itself as `read_display_at`'s. [`Error::InvalidArgument`] for a slot at or past
+    /// [`read::DISPLAY_EXPORT_SLOTS`].
+    pub fn read_display_export_at(
+        &self,
+        display: u32,
+        dst: &mut [u8],
+        slot: u32,
+    ) -> ((u32, u32), Result<bool, Error>) {
+        entry::run(|_| match self.reads.get(display as usize) {
+            Some(read) => read.read_export(dst, slot),
+            None => ((0, 0), Err(Error::InvalidArgument)),
+        })
     }
 
     /// How many displays the device has: 1 to `RGFX_DISPLAYS_MAX`

@@ -299,7 +299,50 @@ static void check_displays(void) {
         CHECK(at.x == 0 && at.y == 0);
         /* Nothing presented: the display's changes are not counted. */
         CHECK(rvg_graphics_device_display_serial_at(d, display) == 0);
+        /* No export target: a read that exports into the slot reads, and exports nothing. */
+        bool exported = true;
+        uint8_t *frame = malloc(length);
+        CHECK(frame != NULL);
+        if (frame) {
+            CHECK_STATUS(rvg_graphics_device_read_display_export_at(d, display, 0, frame, length,
+                                                                    &width, &height, &exported),
+                         RVG_OK);
+            CHECK(!exported && width == 1920 && height == 1080);
+            CHECK(frame[0] == 0 && frame[1] == 0 && frame[2] == 0 && frame[3] == 0xff);
+            exported = true;
+            CHECK_STATUS(rvg_graphics_device_read_display_export_at(
+                             d, display, RVG_DISPLAY_EXPORT_SLOTS, frame, length, NULL, NULL,
+                             &exported),
+                         RVG_ERR_INVALID_ARGUMENT);
+            CHECK(!exported);
+            free(frame);
+        }
+#if defined(_WIN32)
+        CHECK_STATUS(rvg_graphics_device_set_display_export_at(d, display, 0, NULL, 0, 0, 0),
+                     RVG_OK);
+        CHECK_STATUS(rvg_graphics_device_set_display_export_at(d, display,
+                                                               RVG_DISPLAY_EXPORT_SLOTS, NULL,
+                                                               0, 0, 0),
+                     RVG_ERR_INVALID_ARGUMENT);
+#else
+        CHECK_STATUS(rvg_graphics_device_set_display_export_at(d, display, 0, NULL, 0, 0, 0),
+                     RVG_ERR_UNSUPPORTED);
+#endif
     }
+    {
+        uint8_t luid[8];
+        RvgStatus luid_status = rvg_graphics_device_adapter_luid(d, luid);
+        CHECK(luid_status == RVG_OK || luid_status == RVG_ERR_UNSUPPORTED);
+        CHECK_STATUS(rvg_graphics_device_adapter_luid(d, NULL), RVG_ERR_INVALID_ARGUMENT);
+        CHECK_STATUS(rvg_graphics_device_adapter_luid(NULL, luid), RVG_ERR_INVALID_ARGUMENT);
+    }
+#if defined(_WIN32)
+    CHECK_STATUS(rvg_graphics_device_set_display_export_at(d, 2, 0, NULL, 0, 0, 0),
+                 RVG_ERR_INVALID_ARGUMENT);
+#else
+    CHECK_STATUS(rvg_graphics_device_set_display_export_at(d, 2, 0, NULL, 0, 0, 0),
+                 RVG_ERR_UNSUPPORTED);
+#endif
     uint32_t width = 1, height = 1;
     uint8_t pixel[4];
     CHECK_STATUS(rvg_graphics_device_read_display_at(d, 2, pixel, sizeof pixel, &width, &height),

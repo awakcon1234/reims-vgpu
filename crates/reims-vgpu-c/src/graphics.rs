@@ -26,7 +26,7 @@ use crate::ffi;
 use crate::handle;
 use crate::memory::{RvgMemoryMap, RvgMemoryRangeFile, memory_map};
 use crate::sized::{self, HostStruct};
-use crate::status::{RVG_ERR_INVALID_ARGUMENT, RVG_OK, RvgStatus, status};
+use crate::status::{RVG_ERR_INVALID_ARGUMENT, RVG_ERR_UNSUPPORTED, RVG_OK, RvgStatus, status};
 use crate::table::{RvgDestroyFn, Table, WithTable};
 use crate::window::{RvgWindowConfig, window_callbacks};
 use crate::{Plat, null_handle};
@@ -98,6 +98,13 @@ pub const RVG_GRAPHICS_DOORBELL_PAGES: u32 = 256;
 /// The most displays a graphics device has (RvgGraphicsDeviceConfig's `display_count`).
 pub const RVG_GRAPHICS_DISPLAYS_MAX: u32 = 4;
 
+/// How many export targets a display takes (WSM; rvg_graphics_device_set_display_export_at).
+pub const RVG_DISPLAY_EXPORT_SLOTS: u32 = 4;
+
+/// The bind flags an export target's Direct3D 11 texture is made with at least (WSM):
+/// `D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET`.
+pub const RVG_DISPLAY_EXPORT_BIND_FLAGS: u32 = 0x28;
+
 const _: () = {
     use reims_vgpu_graphics::wire;
     assert!(RVG_GRAPHICS_PCI_VENDOR_ID == wire::RGFX_PCI_VENDOR_ID);
@@ -118,6 +125,8 @@ const _: () = {
     assert!(RVG_GRAPHICS_DOORBELL_PAGE_SIZE == wire::RGFX_DOORBELL_PAGE_SIZE);
     assert!(RVG_GRAPHICS_DOORBELL_PAGES == wire::RGFX_DOORBELL_PAGES);
     assert!(RVG_GRAPHICS_DISPLAYS_MAX == wire::RGFX_DISPLAYS_MAX);
+    assert!(RVG_DISPLAY_EXPORT_SLOTS == reims_vgpu::DISPLAY_EXPORT_SLOTS);
+    assert!(RVG_DISPLAY_EXPORT_BIND_FLAGS == reims_vgpu::DISPLAY_EXPORT_BIND_FLAGS);
 };
 
 /// `raise_interrupt(ctx, vector)`: raise the device's MSI-X vector `vector` (0).
@@ -1485,6 +1494,150 @@ pub unsafe extern "C" fn rvg_graphics_device_display_serial_at(
         unsafe { live(device, "rvg_graphics_device_display_serial_at") }
             .device
             .display_serial_at(display)
+    })
+}
+
+/// The LUID of the DXGI adapter the reads of the device's displays draw on (WSM), as Vulkan's
+/// `deviceLUID` holds it, into the 8 bytes at `luid`: the adapter a host makes a display's export
+/// targets on (rvg_graphics_device_set_display_export_at). RVG_ERR_UNSUPPORTED, with nothing
+/// written, where the library knows none (off Windows) or refused the reads' draw;
+/// RVG_ERR_INVALID_ARGUMENT for a NULL `luid`. The first call makes the reads' draw, as the first
+/// read does. On any thread. Calls back: never.
+///
+/// # Safety
+/// `device` is NULL or a live graphics device handle; `luid` is NULL or holds 8 writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_adapter_luid(
+    device: *const RvgGraphicsDevice,
+    luid: *mut u8,
+) -> RvgStatus {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
+        if luid.is_null() {
+            return RVG_ERR_INVALID_ARGUMENT;
+        }
+        match d.device.adapter_luid() {
+            Some(id) => {
+                // SAFETY: the caller's contract: 8 writable bytes.
+                unsafe { std::ptr::copy_nonoverlapping(id.as_ptr(), luid, id.len()) };
+                RVG_OK
+            }
+            None => RVG_ERR_UNSUPPORTED,
+        }
+    })
+}
+
+/// Display `display`'s export target `slot`, below RVG_DISPLAY_EXPORT_SLOTS (WSM): the BGRA8
+/// (DXGI_FORMAT_B8G8R8A8_UNORM) Direct3D 11 texture of `width` x `height` that the NT handle
+/// `handle` of this process shares, made on the adapter of rvg_graphics_device_adapter_luid with
+/// D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE, no keyed mutex, and bind
+/// flags `bind_flags` that hold RVG_DISPLAY_EXPORT_BIND_FLAGS; a NULL `handle` empties the slot.
+/// The import borrows the handle: the host closes it when it likes. A read of the display that
+/// exports into the slot (rvg_graphics_device_read_display_export_at) copies its frame into the
+/// texture on the GPU. RVG_ERR_INVALID_ARGUMENT for a display at or past the device's count, a
+/// slot at or past RVG_DISPLAY_EXPORT_SLOTS, a size of 0 or bind flags without those;
+/// RVG_ERR_METAL where the library refuses the import (a texture on another adapter, of another
+/// format), the slot then empty; RVG_ERR_UNSUPPORTED off Windows. Waits for a read of the display
+/// under way. On any thread. Calls back: never.
+///
+/// # Safety
+/// `device` is NULL or a live graphics device handle; `handle` is NULL or an NT handle of this
+/// process to a shared Direct3D 11 texture as above.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_set_display_export_at(
+    device: *mut RvgGraphicsDevice,
+    display: u32,
+    slot: u32,
+    handle: *mut c_void,
+    width: u32,
+    height: u32,
+    bind_flags: u32,
+) -> RvgStatus {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
+        #[cfg(windows)]
+        {
+            let target = (!handle.is_null()).then(|| {
+                // SAFETY: the caller's contract: an NT handle of this process, open for the call.
+                let borrowed = unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(handle) };
+                (borrowed, width, height, bind_flags)
+            });
+            match d.device.set_display_export_at(display, slot, target) {
+                Ok(()) => RVG_OK,
+                Err(e) => status(e),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (d, display, slot, handle, width, height, bind_flags);
+            RVG_ERR_UNSUPPORTED
+        }
+    })
+}
+
+/// rvg_graphics_device_read_display_at, and the frame also copied on the GPU into display
+/// `display`'s export target `slot` (WSM; rvg_graphics_device_set_display_export_at): `*exported`
+/// true once the texture holds the frame read, which is so when this returns, its memory handed
+/// back to Direct3D 11; false where nothing was exported: no target in the slot, one of another
+/// size than the read's or lost to a recovery of the GPU, a read with no draw (a display that
+/// shows nothing), a copy the library refused. The host reads the texture after this returns,
+/// and calls this with the slot again only once its own reads of it have completed on the GPU.
+/// RVG_ERR_INVALID_ARGUMENT for a slot at or past RVG_DISPLAY_EXPORT_SLOTS, `*exported` false;
+/// otherwise as rvg_graphics_device_read_display_at. Reads of one display run one at a time. On
+/// any thread. Calls back: never.
+///
+/// # Safety
+/// As rvg_graphics_device_read_display_at's; `exported` is NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_read_display_export_at(
+    device: *mut RvgGraphicsDevice,
+    display: u32,
+    slot: u32,
+    dst: *mut u8,
+    dst_length: usize,
+    width: *mut u32,
+    height: *mut u32,
+    exported: *mut bool,
+) -> RvgStatus {
+    ffi::export(|| {
+        // SAFETY: the caller's contract.
+        unsafe { handle::write_out(exported, false) };
+        // SAFETY: the caller's contract.
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            // SAFETY: the caller's contract.
+            unsafe {
+                handle::write_out(width, 0);
+                handle::write_out(height, 0);
+            }
+            return RVG_ERR_INVALID_ARGUMENT;
+        };
+        let mut none: [u8; 0] = [];
+        let dst: &mut [u8] = if dst.is_null() {
+            &mut none
+        } else {
+            // SAFETY: the caller's contract.
+            unsafe { std::slice::from_raw_parts_mut(dst, dst_length) }
+        };
+        let ((w, h), read) = d.device.read_display_export_at(display, dst, slot);
+        // SAFETY: the caller's contract.
+        unsafe {
+            handle::write_out(width, w);
+            handle::write_out(height, h);
+        }
+        match read {
+            Ok(copied) => {
+                // SAFETY: the caller's contract.
+                unsafe { handle::write_out(exported, copied) };
+                RVG_OK
+            }
+            Err(e) => status(e),
+        }
     })
 }
 

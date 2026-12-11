@@ -15097,6 +15097,391 @@ fn on_vulkan_a_read_of_the_display_gives_the_scanout_s_pixels() {
     filled(&dst, "once the panel is on");
 }
 
+/// On the Vulkan platform on Windows, a read that exports copies its frame into the host's
+/// Direct3D 11 texture (`read`'s module doc, "Exports"): the texture, read back through
+/// Direct3D 11 once the read returned, holds the guest's scanout pixel for pixel, as the read's
+/// own pixels do. A target of another size, an emptied slot and a slot with none export nothing;
+/// a slot past the count is refused
+#[cfg(windows)]
+#[test]
+#[ignore = "needs Direct3D 11 on the rt device's GPU: run on the Windows host"]
+fn on_vulkan_a_read_exports_the_scanout_into_a_direct3d_11_texture() {
+    use std::os::windows::io::{AsHandle as _, FromRawHandle as _, OwnedHandle};
+
+    let platform = crate::singleton::platform();
+    let config = GraphicsConfig {
+        callbacks: GraphicsCallbacks {
+            raise_interrupt: None,
+            ..GraphicsCallbacks::default()
+        },
+        window: None,
+        memory_map: None,
+        guest_arch: GuestArch::X86_64,
+        doorbell_pages: false,
+        ..GraphicsConfig::default()
+    };
+    let device = GraphicsDevice::with_platform(platform, config).unwrap();
+    let full = |x: usize, y: usize| [x as u8, y as u8, (x ^ y) as u8, 0xff - x as u8];
+    // SAFETY: the scanout lies in the device's region, mapped while the device lives.
+    unsafe {
+        let base = device.region_base().add(RGFX_ALLOCATIONS_OFFSET as usize);
+        for y in 0..1080 {
+            for x in 0..1920 {
+                std::ptr::copy_nonoverlapping(full(x, y).as_ptr(), base.add((y * 1920 + x) * 4), 4);
+            }
+        }
+    }
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    assert_eq!(
+        answered(&device, &mut guest, set_scanout(1920, 1080, 1920 * 4)),
+        RGFX_STATUS_OK
+    );
+    let luid = device.adapter_luid().expect("the reads' adapter");
+    let d3d = d3d11::Device::on(luid);
+    let texture = d3d.shared_texture(1920, 1080);
+    let small = d3d.shared_texture(640, 480);
+    let flags = DISPLAY_EXPORT_BIND_FLAGS;
+    // SAFETY: NT handles the textures' shares made, ours to close.
+    let (handle, small_handle) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(d3d.share(texture)),
+            OwnedHandle::from_raw_handle(d3d.share(small)),
+        )
+    };
+    let target = Some((handle.as_handle(), 1920, 1080, flags));
+    assert_eq!(device.set_display_export_at(0, 1, target), Ok(()));
+    let small_target = Some((small_handle.as_handle(), 640, 480, flags));
+    assert_eq!(device.set_display_export_at(0, 2, small_target), Ok(()));
+    drop((handle, small_handle)); // the imports borrowed them
+
+    let mut dst = vec![7u8; 1920 * 1080 * 4];
+    assert_eq!(
+        device.read_display_export_at(0, &mut dst, 1),
+        ((1920, 1080), Ok(true))
+    );
+    let exported = d3d.read_back(texture, 1920, 1080);
+    let unlike = (0..1080)
+        .flat_map(|y| (0..1920).map(move |x| (x, y)))
+        .find(|&(x, y)| exported[(y * 1920 + x) * 4..][..4] != full(x, y));
+    assert_eq!(unlike, None, "the first exported pixel unlike the guest's");
+    assert!(exported == dst, "the export unlike the read");
+
+    assert_eq!(
+        device.read_display_export_at(0, &mut dst, 2),
+        ((1920, 1080), Ok(false)),
+        "a target of another size"
+    );
+    assert_eq!(
+        device.read_display_export_at(0, &mut dst, 0),
+        ((1920, 1080), Ok(false)),
+        "a slot with no target"
+    );
+    assert_eq!(
+        device.read_display_export_at(0, &mut dst, DISPLAY_EXPORT_SLOTS),
+        ((1920, 1080), Err(Error::InvalidArgument))
+    );
+    assert_eq!(device.set_display_export_at(0, 1, None), Ok(()));
+    assert_eq!(
+        device.read_display_export_at(0, &mut dst, 1),
+        ((1920, 1080), Ok(false)),
+        "an emptied slot"
+    );
+    assert_eq!(
+        device.set_display_export_at(0, DISPLAY_EXPORT_SLOTS, None),
+        Err(Error::InvalidArgument)
+    );
+    d3d.release(texture);
+    d3d.release(small);
+}
+
+/// Direct3D 11 for the export test: a device on an adapter, BGRA8 textures shared by NT handle,
+/// and their pixels read back, through the COM interfaces' vtables.
+#[cfg(windows)]
+mod d3d11 {
+    use std::ffi::c_void;
+
+    /// A COM interface's ID.
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+
+    impl Guid {
+        const fn from_u128(v: u128) -> Guid {
+            Guid(
+                (v >> 96) as u32,
+                (v >> 80) as u16,
+                (v >> 64) as u16,
+                (v as u64).to_be_bytes(),
+            )
+        }
+    }
+
+    /// `LUID`.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Luid {
+        low: u32,
+        high: i32,
+    }
+
+    /// `D3D11_TEXTURE2D_DESC`.
+    #[repr(C)]
+    struct TextureDesc {
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        array_size: u32,
+        format: u32,
+        sample_count: u32,
+        sample_quality: u32,
+        usage: u32,
+        bind_flags: u32,
+        cpu_access_flags: u32,
+        misc_flags: u32,
+    }
+
+    /// `D3D11_MAPPED_SUBRESOURCE`.
+    #[repr(C)]
+    struct Mapped {
+        data: *mut c_void,
+        row_pitch: u32,
+        depth_pitch: u32,
+    }
+
+    type Handle = *mut c_void;
+
+    #[link(name = "d3d11")]
+    unsafe extern "system" {
+        fn D3D11CreateDevice(
+            adapter: *mut c_void,
+            driver_type: i32,
+            software: *mut c_void,
+            flags: u32,
+            levels: *const u32,
+            level_count: u32,
+            sdk_version: u32,
+            device: *mut *mut c_void,
+            level: *mut u32,
+            context: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "dxgi")]
+    unsafe extern "system" {
+        fn CreateDXGIFactory1(riid: *const Guid, factory: *mut *mut c_void) -> i32;
+    }
+
+    /// `D3D_DRIVER_TYPE_UNKNOWN`.
+    const DRIVER_UNKNOWN: i32 = 0;
+    /// `D3D11_CREATE_DEVICE_BGRA_SUPPORT`.
+    const BGRA_SUPPORT: u32 = 0x20;
+    /// `D3D11_SDK_VERSION`.
+    const SDK_VERSION: u32 = 7;
+    /// `DXGI_FORMAT_B8G8R8A8_UNORM`.
+    const BGRA8: u32 = 87;
+    /// `D3D11_USAGE_STAGING`.
+    const STAGING: u32 = 3;
+    /// `IDXGIFactory4`.
+    const IID_FACTORY4: Guid = Guid::from_u128(0x1bc6ea02_ef36_464f_bf0c_21ca39e5168a);
+    /// `IDXGIAdapter`.
+    const IID_ADAPTER: Guid = Guid::from_u128(0x2411e7e1_12ac_4ccf_bd14_9798e8534dc0);
+    /// `IDXGIResource1`.
+    const IID_RESOURCE1: Guid = Guid::from_u128(0x30961379_4609_4a41_998e_54fe567ee0c1);
+
+    /// The function at `index` of `object`'s vtable.
+    ///
+    /// # Safety
+    /// `object` is a live COM object whose vtable has a function of type `F` there.
+    unsafe fn method<F: Copy>(object: *mut c_void, index: usize) -> F {
+        // SAFETY: the caller's contract.
+        unsafe {
+            let vtable = *(object as *const *const *const c_void);
+            std::mem::transmute_copy::<*const c_void, F>(&*vtable.add(index))
+        }
+    }
+
+    /// `IUnknown::Release`.
+    fn release(object: *mut c_void) {
+        type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+        // SAFETY: a live COM object; Release is IUnknown's third method.
+        unsafe { method::<Release>(object, 2)(object) };
+    }
+
+    /// A Direct3D 11 device and its immediate context.
+    pub(super) struct Device {
+        device: *mut c_void,
+        context: *mut c_void,
+    }
+
+    impl Device {
+        /// A device on the adapter of `luid`.
+        pub(super) fn on(luid: [u8; 8]) -> Device {
+            let luid = Luid {
+                low: u32::from_le_bytes(luid[..4].try_into().unwrap()),
+                high: i32::from_le_bytes(luid[4..].try_into().unwrap()),
+            };
+            let mut factory: *mut c_void = std::ptr::null_mut();
+            // SAFETY: an out pointer for the factory.
+            let hr = unsafe { CreateDXGIFactory1(&IID_FACTORY4, &mut factory) };
+            assert!(hr >= 0 && !factory.is_null(), "CreateDXGIFactory1: {hr:#x}");
+            let mut adapter: *mut c_void = std::ptr::null_mut();
+            type ByLuid =
+                unsafe extern "system" fn(*mut c_void, Luid, *const Guid, *mut *mut c_void) -> i32;
+            // SAFETY: IDXGIFactory4::EnumAdapterByLuid, its 27th method.
+            let hr =
+                unsafe { method::<ByLuid>(factory, 26)(factory, luid, &IID_ADAPTER, &mut adapter) };
+            release(factory);
+            assert!(hr >= 0 && !adapter.is_null(), "EnumAdapterByLuid: {hr:#x}");
+            let (mut device, mut context) = (std::ptr::null_mut(), std::ptr::null_mut());
+            // SAFETY: the adapter and out pointers.
+            let hr = unsafe {
+                D3D11CreateDevice(
+                    adapter,
+                    DRIVER_UNKNOWN,
+                    std::ptr::null_mut(),
+                    BGRA_SUPPORT,
+                    std::ptr::null(),
+                    0,
+                    SDK_VERSION,
+                    &mut device,
+                    std::ptr::null_mut(),
+                    &mut context,
+                )
+            };
+            release(adapter);
+            assert!(hr >= 0, "D3D11CreateDevice: {hr:#x}");
+            Device { device, context }
+        }
+
+        /// A BGRA8 texture of `width` x `height`, of `usage`, `bind` and `misc`: a staging one
+        /// readable by the CPU.
+        fn texture(&self, (width, height): (u32, u32), usage: u32, bind: u32, misc: u32) -> Handle {
+            let desc = TextureDesc {
+                width,
+                height,
+                mip_levels: 1,
+                array_size: 1,
+                format: BGRA8,
+                sample_count: 1,
+                sample_quality: 0,
+                usage,
+                bind_flags: bind,
+                cpu_access_flags: if usage == STAGING { 0x20000 } else { 0 },
+                misc_flags: misc,
+            };
+            let mut texture: *mut c_void = std::ptr::null_mut();
+            type Create = unsafe extern "system" fn(
+                *mut c_void,
+                *const TextureDesc,
+                *const c_void,
+                *mut *mut c_void,
+            ) -> i32;
+            // SAFETY: ID3D11Device::CreateTexture2D, its 6th method.
+            let hr = unsafe {
+                method::<Create>(self.device, 5)(self.device, &desc, std::ptr::null(), &mut texture)
+            };
+            assert!(hr >= 0 && !texture.is_null(), "CreateTexture2D: {hr:#x}");
+            texture
+        }
+
+        /// An export target's texture: default usage, the export's bind flags, shared by NT
+        /// handle (`D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE`) with no
+        /// keyed mutex.
+        pub(super) fn shared_texture(&self, width: u32, height: u32) -> *mut c_void {
+            let bind = crate::DISPLAY_EXPORT_BIND_FLAGS;
+            self.texture((width, height), 0, bind, 0x2 | 0x800)
+        }
+
+        /// An NT handle of `texture`'s share (`IDXGIResource1::CreateSharedHandle`).
+        pub(super) fn share(&self, texture: *mut c_void) -> Handle {
+            let mut resource: *mut c_void = std::ptr::null_mut();
+            type Query =
+                unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32;
+            // SAFETY: IUnknown::QueryInterface.
+            let hr = unsafe { method::<Query>(texture, 0)(texture, &IID_RESOURCE1, &mut resource) };
+            assert!(hr >= 0, "QueryInterface(IDXGIResource1): {hr:#x}");
+            let mut handle: Handle = std::ptr::null_mut();
+            type Share = unsafe extern "system" fn(
+                *mut c_void,
+                *const c_void,
+                u32,
+                *const u16,
+                *mut Handle,
+            ) -> i32;
+            // SAFETY: IDXGIResource1::CreateSharedHandle, its 14th method, for
+            // DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE.
+            let hr = unsafe {
+                method::<Share>(resource, 13)(
+                    resource,
+                    std::ptr::null(),
+                    0x8000_0000 | 1,
+                    std::ptr::null(),
+                    &mut handle,
+                )
+            };
+            release(resource);
+            assert!(hr >= 0 && !handle.is_null(), "CreateSharedHandle: {hr:#x}");
+            handle
+        }
+
+        /// `texture`'s pixels, rows of `width * 4` bytes, through a staging copy.
+        pub(super) fn read_back(&self, texture: *mut c_void, width: u32, height: u32) -> Vec<u8> {
+            let staging = self.texture((width, height), STAGING, 0, 0);
+            type Copy = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void);
+            type Map = unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                i32,
+                u32,
+                *mut Mapped,
+            ) -> i32;
+            type Unmap = unsafe extern "system" fn(*mut c_void, *mut c_void, u32);
+            let mut mapped = Mapped {
+                data: std::ptr::null_mut(),
+                row_pitch: 0,
+                depth_pitch: 0,
+            };
+            let context = self.context;
+            // SAFETY: ID3D11DeviceContext::CopyResource (its 48th method) and Map (its 15th),
+            // D3D11_MAP_READ.
+            let hr = unsafe {
+                method::<Copy>(context, 47)(context, staging, texture);
+                method::<Map>(context, 14)(context, staging, 0, 1, 0, &mut mapped)
+            };
+            assert!(hr >= 0, "Map: {hr:#x}");
+            let row = width as usize * 4;
+            let mut pixels = vec![0u8; row * height as usize];
+            for y in 0..height as usize {
+                // SAFETY: the mapped rows, row_pitch apart.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        (mapped.data as *const u8).add(y * mapped.row_pitch as usize),
+                        pixels.as_mut_ptr().add(y * row),
+                        row,
+                    )
+                };
+            }
+            // SAFETY: ID3D11DeviceContext::Unmap, its 16th method.
+            unsafe { method::<Unmap>(context, 15)(context, staging, 0) };
+            release(staging);
+            pixels
+        }
+
+        /// Lets go of `texture`.
+        pub(super) fn release(&self, texture: *mut c_void) {
+            release(texture);
+        }
+    }
+
+    impl Drop for Device {
+        fn drop(&mut self) {
+            release(self.context);
+            release(self.device);
+        }
+    }
+}
+
 /// The pixel the odd-width reads put at `(x, y)`, B, G, R and A: no two alike within 7 rows
 fn odd_width_pixel(x: usize, y: usize) -> [u8; 4] {
     let v = x * 7 + y * 131;

@@ -117,6 +117,11 @@ impl ApiPlatform for RtPlatform {
         self.set_host_memory_limit(bytes);
     }
 
+    /// The LUID Vulkan answers for the device's GPU (`rt_platform::HostGpu`): none off Windows.
+    fn adapter_luid(&self, device: &<Self as Platform>::Device) -> Option<[u8; 8]> {
+        device.host_gpu().luid
+    }
+
     /// The platform's let-go of the process's rt device (`RtPlatform::let_go_of_device`): where
     /// nothing beyond the platform held it, rt tears it down on the calling thread before this
     /// returns, so that no device of rt's is live as the process exits.

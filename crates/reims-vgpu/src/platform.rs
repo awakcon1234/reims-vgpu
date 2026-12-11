@@ -148,6 +148,15 @@ pub trait ApiPlatform: Platform {
     /// `bytes_per_row` after the last. The caller has checked that `dst` holds them.
     fn read_pixels(&self, texture: &Self::Texture, dst: &mut [u8], bytes_per_row: usize);
 
+    /// The LUID of the DXGI adapter that `device`'s GPU is (WSM), as Vulkan's `deviceLUID` holds
+    /// it: the adapter a host makes the Direct3D 11 textures on that a display's reads copy their
+    /// frames into (`graphics::read`, "Exports"). `None` where the platform knows none, as by
+    /// default.
+    fn adapter_luid(&self, device: &Self::Device) -> Option<[u8; 8]> {
+        let _ = device;
+        None
+    }
+
     /// A texture of `desc` on `device` of the platform's own, for a helper the guest never
     /// reaches (the window's glyph of the guest's cursor, `graphics::sink`'s `cursor`), so that no
     /// address or ID the guest reads depends on it: a plain texture of a descriptor of `desc` by

@@ -28,6 +28,18 @@
 //! asks. A read holds the presented surface's block while its draw reads it, as a window's draw
 //! does, so a release of the block is answered once that GPU copy has finished. Reads run one
 //! at a time, and keep their texture for the next read of the same size.
+//!
+//! **Exports** (WSM, Windows). A host that encodes the frames on the GPU (WSM's `wsm remote`,
+//! H.264 through the GPU's encoder) gives a display up to [`DISPLAY_EXPORT_SLOTS`] targets: BGRA8
+//! Direct3D 11 textures it made on the device's own adapter ([`DisplayRead::adapter_luid`]) and
+//! shares by NT handle, which the platform imports (`GpuDevice::import_d3d11_surface`). A read
+//! asked to export into one ([`DisplayRead::read_export`]) copies its texture into the target in
+//! the same command buffer, after the draw, and the read's wait for that command buffer covers the
+//! copy: once the read returns, the target holds the frame read, and the platform has handed the
+//! texture's memory back to Direct3D 11 (its acquire and release around each submission). The host
+//! orders its own reads of a target after that return, and the next read that exports into it
+//! after its own reads have completed on the GPU; no keyed mutex is used. A read with no draw (a
+//! display that shows nothing: black) and a target of another size than the read's export nothing.
 
 use std::sync::{Arc, OnceLock};
 
@@ -63,6 +75,23 @@ const READ_RESOURCE_OPTIONS: u64 = 0;
 /// A pixel the display shows where it shows nothing: opaque black, B, G, R, A.
 const BLACK: [u8; 4] = [0, 0, 0, 0xff];
 
+/// How many export targets a display takes (the module doc, "Exports").
+pub const DISPLAY_EXPORT_SLOTS: u32 = 4;
+
+/// The `BindFlags` an export target's Direct3D 11 texture is made with, at least
+/// (`D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET`): the uses its texture asks
+/// ([`READ_USAGE`]), as the read's own texture's.
+pub const DISPLAY_EXPORT_BIND_FLAGS: u32 = 0x8 | 0x20;
+
+/// An export target (the module doc, "Exports"): the platform's import of the host's texture, its
+/// size, and the device's recoveries when it was imported; a recovery loses it.
+#[cfg(windows)]
+struct Export<P: ApiPlatform> {
+    size: (u32, u32),
+    recoveries: u64,
+    surface: reims_vgpu_vulkan::core::platform::resource::ImportedSurface<P>,
+}
+
 /// A read's texture, with its size and the device's recoveries when it was made
 /// (`GpuDevice::recoveries`): a texture made before a recovery is made again, as the draws' kept
 /// objects are (`sink`'s module doc, "A recovered device").
@@ -86,6 +115,9 @@ pub(crate) struct DisplayRead<P: ApiPlatform> {
     draw: OnceLock<Option<ScanoutDraw<P>>>,
     /// The last read's texture and its size: held through a read, so reads run one at a time.
     texture: Mutex<Option<ReadTexture<P>>>,
+    /// The export targets, [`DISPLAY_EXPORT_SLOTS`] of them (the module doc, "Exports").
+    #[cfg(windows)]
+    exports: Mutex<Vec<Option<Export<P>>>>,
 }
 
 impl<P: ApiPlatform> DisplayRead<P> {
@@ -109,6 +141,8 @@ impl<P: ApiPlatform> DisplayRead<P> {
             room,
             draw: OnceLock::new(),
             texture: Mutex::new(None),
+            #[cfg(windows)]
+            exports: Mutex::new((0..DISPLAY_EXPORT_SLOTS).map(|_| None).collect()),
         }
     }
 
@@ -149,11 +183,111 @@ impl<P: ApiPlatform> DisplayRead<P> {
     pub(crate) fn read(&self, dst: &mut [u8]) -> ((u32, u32), Result<(), Error>) {
         let mode = offered_in(self.screen.mode(), self.room);
         let size = (mode.width, mode.height);
-        (size, self.read_at(size, dst))
+        (size, self.read_at(size, dst, None).map(|_| ()))
     }
 
-    /// [`Self::read`] at the mode's size `(width, height)`.
-    fn read_at(&self, (width, height): (u32, u32), dst: &mut [u8]) -> Result<(), Error> {
+    /// [`Self::read`], and the frame copied into export target `slot` too (the module doc,
+    /// "Exports"): `Ok(true)` once it is there, `Ok(false)` where nothing was exported (no such
+    /// target, one of another size or lost to a recovery, a read with no draw, a copy the
+    /// platform refused), the read itself as [`Self::read`]'s. [`Error::InvalidArgument`] for a
+    /// slot past [`DISPLAY_EXPORT_SLOTS`].
+    pub(crate) fn read_export(
+        &self,
+        dst: &mut [u8],
+        slot: u32,
+    ) -> ((u32, u32), Result<bool, Error>) {
+        let mode = offered_in(self.screen.mode(), self.room);
+        let size = (mode.width, mode.height);
+        if slot >= DISPLAY_EXPORT_SLOTS {
+            return (size, Err(Error::InvalidArgument));
+        }
+        (size, self.read_at(size, dst, Some(slot as usize)))
+    }
+
+    /// The reads' draw, made at the first call: [`Error::Metal`] where the platform refused it.
+    fn draw(&self) -> Result<&ScanoutDraw<P>, Error> {
+        self.draw
+            .get_or_init(|| {
+                ScanoutDraw::for_reads(
+                    Arc::clone(&self.platform),
+                    &self.region,
+                    &self.shown,
+                    &self.presented,
+                )
+            })
+            .as_ref()
+            .ok_or(Error::Metal)
+    }
+
+    /// The LUID of the DXGI adapter the reads draw on (the module doc, "Exports"): the adapter an
+    /// export target's texture is made on. `None` where the platform knows none, or refused the
+    /// draw.
+    pub(crate) fn adapter_luid(&self) -> Option<[u8; 8]> {
+        let draw = self.draw().ok()?;
+        self.platform.adapter_luid(&draw.device)
+    }
+
+    /// Export target `slot` (the module doc, "Exports"): the BGRA8 Direct3D 11 texture of
+    /// `width` × `height` that `handle` shares, made with `bind_flags`, which hold
+    /// [`DISPLAY_EXPORT_BIND_FLAGS`]; `None` empties the slot. The import borrows the handle: the
+    /// caller closes it. [`Error::InvalidArgument`] for a slot past [`DISPLAY_EXPORT_SLOTS`], a
+    /// size of 0 or past the reads' largest, or bind flags without those; [`Error::Metal`] where
+    /// the platform refuses the draw or the import (a texture on another adapter, of another
+    /// format), the slot then empty. Waits for a read under way: none uses the slot meanwhile.
+    #[cfg(windows)]
+    pub(crate) fn set_export(
+        &self,
+        slot: u32,
+        target: Option<(std::os::windows::io::BorrowedHandle<'_>, u32, u32, u32)>,
+    ) -> Result<(), Error> {
+        use reims_vgpu_vulkan::core::platform::resource::D3d11PlaneDesc;
+
+        let slot = usize::try_from(slot)
+            .ok()
+            .filter(|&slot| slot < DISPLAY_EXPORT_SLOTS as usize)
+            .ok_or(Error::InvalidArgument)?;
+        // The read texture's lock, as a read holds it through its copy.
+        let _reading = self.texture.lock();
+        let mut exports = self.exports.lock();
+        exports[slot] = None;
+        let Some((handle, width, height, bind_flags)) = target else {
+            return Ok(());
+        };
+        if !(1..=MAX_READ_SIZE).contains(&width)
+            || !(1..=MAX_READ_SIZE).contains(&height)
+            || bind_flags & DISPLAY_EXPORT_BIND_FLAGS != DISPLAY_EXPORT_BIND_FLAGS
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let draw = self.draw()?;
+        let plane = D3d11PlaneDesc {
+            handle,
+            image_format: BGRA8_UNORM,
+            pixel_format: BGRA8_UNORM,
+            width: u64::from(width),
+            height: u64::from(height),
+            usage: READ_USAGE,
+            bind_flags,
+        };
+        let made = no_catch(draw.device.import_d3d11_surface(OnFault::Die, &[plane]))
+            .filter(|made| made.planes.len() == 1)
+            .ok_or(Error::Metal)?;
+        exports[slot] = Some(Export {
+            size: (width, height),
+            recoveries: draw.device.recoveries(),
+            surface: made,
+        });
+        Ok(())
+    }
+
+    /// [`Self::read`] at the mode's size `(width, height)`, and into export target `export` where
+    /// given (`Ok(true)` once there).
+    fn read_at(
+        &self,
+        (width, height): (u32, u32),
+        dst: &mut [u8],
+        export: Option<usize>,
+    ) -> Result<bool, Error> {
         let row = usize::try_from(width)
             .ok()
             .and_then(|w| w.checked_mul(4))
@@ -166,18 +300,7 @@ impl<P: ApiPlatform> DisplayRead<P> {
         if !(1..=MAX_READ_SIZE).contains(&width) || !(1..=MAX_READ_SIZE).contains(&height) {
             return Err(Error::Metal);
         }
-        let draw = self
-            .draw
-            .get_or_init(|| {
-                ScanoutDraw::for_reads(
-                    Arc::clone(&self.platform),
-                    &self.region,
-                    &self.shown,
-                    &self.presented,
-                )
-            })
-            .as_ref()
-            .ok_or(Error::Metal)?;
+        let draw = self.draw()?;
         let mut kept = self.texture.lock();
         let made_for = (width, height, draw.device.recoveries());
         if !kept.as_ref().is_some_and(|(at, _)| *at == made_for) {
@@ -187,6 +310,20 @@ impl<P: ApiPlatform> DisplayRead<P> {
         let Some((_, texture)) = kept.as_ref() else {
             return Err(Error::Metal);
         };
+        // The export target, where asked and of the read's size (the module doc, "Exports").
+        #[cfg(windows)]
+        let exports = self.exports.lock();
+        #[cfg(windows)]
+        let target = export
+            .and_then(|slot| exports.get(slot)?.as_ref())
+            .filter(|e| e.size == (width, height) && e.recoveries == made_for.2)
+            .and_then(|e| e.surface.planes.first());
+        #[cfg(not(windows))]
+        let target: Option<&P::Texture> = {
+            let _ = export;
+            None
+        };
+        let mut exported = false;
         let whole = PixelRect {
             x: 0,
             y: 0,
@@ -206,6 +343,9 @@ impl<P: ApiPlatform> DisplayRead<P> {
                 let Some((command_buffer, hold)) = shown else {
                     return Some(None);
                 };
+                if let Some(target) = target {
+                    exported = export_into::<P>(&command_buffer, texture, target, (width, height));
+                }
                 no_catch(command_buffer.commit(OnFault::Die));
                 no_catch(command_buffer.wait_until_completed(OnFault::Die));
                 // The draw has read the surface's block.
@@ -218,13 +358,13 @@ impl<P: ApiPlatform> DisplayRead<P> {
             for pixel in dst.as_chunks_mut::<4>().0 {
                 pixel.copy_from_slice(&BLACK);
             }
-            return Ok(());
+            return Ok(false);
         };
         if status == CommandBufferStatus::ERROR {
             return Err(Error::Gpu);
         }
         self.platform.read_pixels(texture, dst, row);
-        Ok(())
+        Ok(exported)
     }
 
     /// A texture of `width` × `height` for the reads, on the draw's device; [`Error::Metal`]
@@ -251,4 +391,37 @@ impl<P: ApiPlatform> DisplayRead<P> {
         name_role::<P>(Role::ReadTarget, HostObject::Texture(&texture));
         Ok(texture)
     }
+}
+
+/// Encodes a copy of `texture` (`width` × `height`) into `target` in `command_buffer`, after what
+/// it holds (the module doc, "Exports"): whether the platform recorded it. A refusal is the
+/// export's alone: the read goes on.
+fn export_into<P: ApiPlatform>(
+    command_buffer: &P::CommandBuffer,
+    texture: &P::Texture,
+    target: &P::Texture,
+    (width, height): (u32, u32),
+) -> bool {
+    use reims_vgpu_vulkan::core::platform::blit::{BlitCmd, BlitEncoder as _};
+    use reims_vgpu_vulkan::core::platform::types::{MtlOrigin, MtlSize};
+
+    let Some(blit) = no_catch(command_buffer.blit_encoder(OnFault::Die)) else {
+        return false;
+    };
+    let copied = no_catch(blit.encode(
+        OnFault::Die,
+        BlitCmd::CopyTextureRegion {
+            source_texture: texture,
+            source_slice: 0,
+            source_level: 0,
+            source_origin: MtlOrigin::new(0, 0, 0),
+            source_size: MtlSize::new(u64::from(width), u64::from(height), 1),
+            destination_texture: target,
+            destination_slice: 0,
+            destination_level: 0,
+            destination_origin: MtlOrigin::new(0, 0, 0),
+        },
+    ));
+    let ended = no_catch(blit.encode(OnFault::Die, BlitCmd::EndEncoding));
+    copied.recorded() && ended.recorded()
 }
