@@ -213,6 +213,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 [[package]]
 name = "metal2vulkan"
 version = "0.2.0"
+source = "git+https://github.com/awakcon1234/metal2vulkan?rev=bacc9bf48fb52c6bad80eb3a68f7bf519d829f07#bacc9bf48fb52c6bad80eb3a68f7bf519d829f07"
 dependencies = [
  "ash",
  "metal2vulkan-air",
@@ -223,6 +224,7 @@ dependencies = [
 [[package]]
 name = "metal2vulkan-air"
 version = "0.2.0"
+source = "git+https://github.com/awakcon1234/metal2vulkan?rev=bacc9bf48fb52c6bad80eb3a68f7bf519d829f07#bacc9bf48fb52c6bad80eb3a68f7bf519d829f07"
 dependencies = [
  "sha2 0.11.1",
 ]
@@ -230,6 +232,7 @@ dependencies = [
 [[package]]
 name = "metal2vulkan-runtime"
 version = "0.2.0"
+source = "git+https://github.com/awakcon1234/metal2vulkan?rev=bacc9bf48fb52c6bad80eb3a68f7bf519d829f07#bacc9bf48fb52c6bad80eb3a68f7bf519d829f07"
 dependencies = [
  "ash",
  "libc",
