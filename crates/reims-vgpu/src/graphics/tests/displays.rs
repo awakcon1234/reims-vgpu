@@ -724,6 +724,33 @@ fn a_borderless_window_s_display_offers_the_rates_of_the_screen_it_fills() {
     assert_eq!(listed_rates(&device, &mut guest), [60_000]);
 }
 
+/// A display without a window offers its sizes at 60 Hz, and to a guest that took
+/// `DISPLAY_RATE` again at 120, 90 and 75 Hz (WSM's [`HEADLESS_RATES`]), 60 Hz first and preferred
+#[test]
+fn a_headless_display_offers_75_90_and_120_hz_beside_60() {
+    let device = headless_of(1, GraphicsCallbacks::default());
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    assert_eq!(
+        listed_rates(&device, &mut guest),
+        [60_000],
+        "DISPLAY_RATE not taken"
+    );
+    drop(guest);
+
+    let device = headless_of(1, GraphicsCallbacks::default());
+    device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_EXT.into(),
+        RGFX_FEATURE_EXT_DISPLAY_RATE,
+    );
+    device.mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_DRIVER_READY);
+    let mut guest = Guest::new(&device);
+    assert_eq!(
+        listed_rates(&device, &mut guest),
+        [60_000, 120_000, 90_000, 75_000]
+    );
+}
+
 /// The screen the device is given for a display, its window's or the headless one behind the
 /// host's cursor ([`SharedScreen`]), passes on its mode, its rates and the refresh rate set for
 /// it ([`Screen::fixed_rate`]), which the device's list of modes is made from

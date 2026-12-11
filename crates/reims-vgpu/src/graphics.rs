@@ -497,6 +497,13 @@ fn cache_budget(own_memory: u64, unified: bool) -> u64 {
     }
 }
 
+/// The other rates a display without a window offers a guest that takes `DISPLAY_RATE`, in
+/// thousandths of a hertz (WSM): its host reads it over VNC and streams up to 120 frames a second,
+/// so the person picks the guest's rate in macOS's Displays settings. Its mode's own rate, 60 Hz,
+/// stays the first and preferred one, and the display's refreshes run at the rate the guest sets
+/// (`SET_DISPLAY_RATE`).
+const HEADLESS_RATES: [u32; 3] = [75_000, 90_000, 120_000];
+
 /// The mode a display offers before its window has a size, and without a window where the config
 /// gives no headless mode: no screen shows it, so it has no scale.
 const FALLBACK_MODE: Mode = Mode {
@@ -6858,6 +6865,16 @@ impl Screen for HeadlessScreen {
         self.mode
     }
 
+    /// WSM: 75, 90 and 120 Hz beside the mode's own ([`HEADLESS_RATES`]).
+    fn rates(&self) -> Vec<u32> {
+        HEADLESS_RATES.to_vec()
+    }
+
+    /// WSM: no host screen paces it, so it offers rates above its mode's.
+    fn rates_above(&self) -> bool {
+        true
+    }
+
     fn scanout(&self, scanout: Option<Scanout>) {
         *self.shown.scanout.lock() = scanout;
     }
@@ -6895,6 +6912,10 @@ impl Screen for SharedScreen {
 
     fn rates(&self) -> Vec<u32> {
         self.screen.rates()
+    }
+
+    fn rates_above(&self) -> bool {
+        self.screen.rates_above()
     }
 
     fn fixed_rate(&self) -> Option<u32> {
@@ -7001,6 +7022,10 @@ impl Screen for ScreenSlot {
 
     fn rates(&self) -> Vec<u32> {
         self.state.lock().screen.rates()
+    }
+
+    fn rates_above(&self) -> bool {
+        self.state.lock().screen.rates_above()
     }
 
     fn fixed_rate(&self) -> Option<u32> {

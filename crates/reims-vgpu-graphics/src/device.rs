@@ -261,7 +261,8 @@ use crate::device::gate::{Gate, Look, Offer, Waited};
 use crate::device::lanes::{Hand, Key, Lanes};
 use crate::display::cursor_color::CursorColor;
 use crate::display::{
-    CursorImage, Mode, Scanout, ScanoutRoom, Screen, fixed_rate_mode, offered_modes_shaped_in,
+    CursorImage, Mode, Scanout, ScanoutRoom, Screen, fixed_rate_mode,
+    offered_modes_shaped_at_any_rate_in, offered_modes_shaped_in,
 };
 use crate::ops::RgfxCommandBuffer;
 use crate::region::Region;
@@ -4220,7 +4221,15 @@ impl Shared {
             return offered_modes_shaped_in(screen.mode(), &[], room, told, step);
         }
         let Some(fixed) = screen.fixed_rate() else {
-            return offered_modes_shaped_in(screen.mode(), &screen.rates(), room, told, step);
+            let (rates, above) = (screen.rates(), screen.rates_above());
+            return offered_modes_shaped_at_any_rate_in(
+                screen.mode(),
+                &rates,
+                above,
+                room,
+                told,
+                step,
+            );
         };
         let (mode, lowered) = fixed_rate_mode(screen.mode(), fixed);
         let to = if lowered { mode.refresh_mhz } else { 0 };

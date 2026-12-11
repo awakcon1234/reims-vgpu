@@ -553,7 +553,9 @@ is its transport:
   display of QEMU's), each display offers the guest its size of the
   `resolution` property as its mode, its width rounded down to a multiple of
   16 and its height to even, at 60 Hz (the config's `headless_mode_width`
-  and `_height`, or with several sizes `headless_modes`).
+  and `_height`, or with several sizes `headless_modes`); in WSM's build,
+  to a guest that takes `DISPLAY_RATE`, at 75, 90 and 120 Hz too, the rate
+  the guest picks pacing the display's refreshes.
 - **The console** of each display shows what the display shows, with a
   window or without one: at each of its updates (a display change listener's
   refresh, or a screendump of its head) a thread of the device's pool reads

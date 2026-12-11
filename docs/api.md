@@ -535,7 +535,8 @@ Everything a host can set that shapes what the library does, beside the guest's 
 - **The config**: the device's callbacks, how many displays it has (1 to 4), each display's window
   (its callbacks and the mode it opens at), or with no window the mode its displays offer
   (`headless_mode_width` and `_height`, or each display's own in `headless_modes`, at 60 Hz: no
-  host screen shows them to set the rate),
+  host screen shows them to set the rate; WSM's build offers a guest that takes `DISPLAY_RATE`
+  each size at 75, 90 and 120 Hz too, for the guest to set),
   the guest's RAM with the files behind it, through which the GPU reaches an app's no-copy memory
   in the guest's own pages and, on a host GPU that shares the CPU's memory, set the device's
   `recommendedMaxWorkingSetSize` (three quarters of that RAM, at most the host GPU's answer), and the guest's architecture,
@@ -552,7 +553,7 @@ Everything a host can set that shapes what the library does, beside the guest's 
   |---|---|
   | `REIMS_VGPU_LOG` | the library's log lines to stderr, filtered by a level and `target=level` pairs (core's `logging`); unset, nowhere |
   | `REIMS_VGPU_WINDOW_SCREENS`, `_BORDERLESS` | a window's screen, whose refresh rate is the rate of the mode its display offers, and its style (`reims-vgpu-window`) |
-  | `REIMS_VGPU_WINDOW_REFRESH_RATE` | a refresh rate in hertz, above 0 and at most 1000, such as `60` or `59.94`: every window's display offers the guest each of its sizes at that one rate alone, titled or borderless, lowered to its screen's rate where that is lower, with a warning in the log; unset, the screen's rates as above (`reims-vgpu-window`). A headless display stays at 60 Hz |
+  | `REIMS_VGPU_WINDOW_REFRESH_RATE` | a refresh rate in hertz, above 0 and at most 1000, such as `60` or `59.94`: every window's display offers the guest each of its sizes at that one rate alone, titled or borderless, lowered to its screen's rate where that is lower, with a warning in the log; unset, the screen's rates as above (`reims-vgpu-window`). A headless display stays at 60 Hz, with WSM's 75, 90 and 120 Hz beside it for a guest that takes `DISPLAY_RATE` |
   | `REIMS_VGPU_WINDOW_IMPL` | macOS: `sdl` opens SDL3's window in place of AppKit's, in a build with `macos-sdl` |
   | `MESA_VK_DEVICE_SELECT`, `DRI_PRIME`, `VK_LOADER_DEVICE_SELECT` | the Vulkan platform: which of the host's GPUs the library opens: the one the first variable to name a usable GPU names, by its IDs or its PCI address (the Vulkan crate's `device_choice`, which says what it opens where none names one). Mesa's device-select layer and the Vulkan loader read them too |
   | `REIMS_VGPU_STRICT` | the Vulkan platform: `1` ends the process where the host runs out of memory, mappings, files or commit charge, where by default the platform answers as Metal's call answers when memory runs out (the Vulkan crate's `answer`) |

@@ -299,6 +299,20 @@ pub fn offered_modes_shaped_in(
     scale_told: bool,
     step: Option<(u32, u32)>,
 ) -> Vec<Mode> {
+    offered_modes_shaped_at_any_rate_in(mode, rates, false, room, scale_told, step)
+}
+
+/// [`offered_modes_shaped_in`], where `above` lets the other rates lie above the first mode's too
+/// (WSM): for a display no host screen paces ([`Screen::rates_above`]), whose refreshes run at
+/// whichever rate the guest sets. The first mode stays the one the guest prefers.
+pub fn offered_modes_shaped_at_any_rate_in(
+    mode: Mode,
+    rates: &[u32],
+    above: bool,
+    room: ScanoutRoom,
+    scale_told: bool,
+    step: Option<(u32, u32)>,
+) -> Vec<Mode> {
     let step = step.filter(|&(sw, sh)| sw > 0 && sh > 0);
     let first = offered_in_shaped(mode, room, step);
     let mut modes = vec![first];
@@ -326,7 +340,7 @@ pub fn offered_modes_shaped_in(
         });
     }
     let sizes = modes.clone();
-    let rates = other_rates(first.refresh_mhz, rates, MODES_MAX / sizes.len() - 1);
+    let rates = other_rates(first.refresh_mhz, rates, above, MODES_MAX / sizes.len() - 1);
     for &rate in &rates {
         modes.extend(sizes.iter().map(|size| Mode {
             refresh_mhz: rate,
@@ -404,12 +418,17 @@ pub fn fixed_rate_mode(mode: Mode, fixed: u32) -> (Mode, bool) {
 /// rates its screen lists at its size, in thousandths of a hertz: at most `most` of them, highest
 /// first, each below `current` and more than [`RATES_APART_MHZ`] below `current` and below the
 /// rate kept before it. As they are taken highest first, of rates closer than that the one
-/// nearer `current` is kept.
-fn other_rates(current: u32, listed: &[u32], most: usize) -> Vec<u32> {
+/// nearer `current` is kept. Where `above` (WSM), the rates more than [`RATES_APART_MHZ`] above
+/// `current` are taken too, in the same order.
+fn other_rates(current: u32, listed: &[u32], above: bool, most: usize) -> Vec<u32> {
     let mut below: Vec<u32> = listed
         .iter()
         .copied()
-        .filter(|&rate| rate > 0 && current.saturating_sub(rate) > RATES_APART_MHZ)
+        .filter(|&rate| {
+            rate > 0
+                && (current.saturating_sub(rate) > RATES_APART_MHZ
+                    || (above && rate.saturating_sub(current) > RATES_APART_MHZ))
+        })
         .collect();
     below.sort_unstable_by(|a, b| b.cmp(a));
     let mut kept: Vec<u32> = Vec::new();
@@ -506,6 +525,14 @@ pub trait Screen: Send + Sync + 'static {
     /// by default: the display offers its modes at [`Screen::mode`]'s rate alone.
     fn rates(&self) -> Vec<u32> {
         Vec::new()
+    }
+
+    /// Whether [`Screen::rates`] may lie above [`Screen::mode`]'s rate too (WSM): no host screen
+    /// paces the display (one without a window), so its refreshes run at whichever rate the guest
+    /// sets. False by default: a window's screen keeps running at its own rate, so the display
+    /// offers only the rates below it.
+    fn rates_above(&self) -> bool {
+        false
     }
 
     /// The one refresh rate, in thousandths of a hertz, set for the display (a VM's refresh rate,
@@ -1007,15 +1034,30 @@ mod tests {
             [60_000, 59_940, 48_000, 47_952],
             [59_940, 60_000, 47_952, 48_000],
         ] {
-            assert_eq!(other_rates(120_000, &listed, 9), [60_000, 48_000]);
+            assert_eq!(other_rates(120_000, &listed, false, 9), [60_000, 48_000]);
         }
         // Rates more than 0.5 Hz apart are both kept; 0.5 Hz apart, the nearer alone.
-        assert_eq!(other_rates(120_000, &[60_000, 59_400], 9), [60_000, 59_400]);
-        assert_eq!(other_rates(120_000, &[60_000, 59_500], 9), [60_000]);
+        assert_eq!(
+            other_rates(120_000, &[60_000, 59_400], false, 9),
+            [60_000, 59_400]
+        );
+        assert_eq!(other_rates(120_000, &[60_000, 59_500], false, 9), [60_000]);
         // At 60 Hz: 59.94 is the screen's own to the kexts, and 120 is above it.
-        assert_eq!(other_rates(60_000, &[120_000, 59_940, 50_000], 9), [50_000]);
+        assert_eq!(
+            other_rates(60_000, &[120_000, 59_940, 50_000], false, 9),
+            [50_000]
+        );
         // Unknown rates (0) count for nothing.
-        assert_eq!(other_rates(60_000, &[0, 30_000], 9), [30_000]);
+        assert_eq!(other_rates(60_000, &[0, 30_000], false, 9), [30_000]);
+        // WSM: a display no screen paces takes the rates above too, highest first.
+        assert_eq!(
+            other_rates(60_000, &[75_000, 90_000, 120_000, 59_940], true, 9),
+            [120_000, 90_000, 75_000]
+        );
+        assert_eq!(
+            other_rates(60_000, &[75_000, 120_000, 30_000], true, 2),
+            [120_000, 75_000]
+        );
         // The M3 Max's panel, as CoreGraphics lists it (macOS 27.0.1).
         let promotion = mode(3456, 2234, 120_000);
         let listed = [120_000, 60_000, 59_940, 50_000, 48_000, 47_952];
