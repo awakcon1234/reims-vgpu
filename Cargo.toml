@@ -133,3 +133,10 @@ debug-assertions = true
 # suite's `checked` pass leaves them off, and release has none at all (D36).
 [profile.checked.package.objc2]
 debug-assertions = false
+
+# WSM: metal2vulkan at the pinned commit with WSM issue #161's fix (vkEnumeratePhysicalDevices
+# taking VK_INCOMPLETE from the count query), from WSM's fork until upstream has it.
+[patch."https://github.com/steelbrain/metal2vulkan"]
+metal2vulkan = { git = "https://github.com/awakcon1234/metal2vulkan", rev = "bacc9bf48fb52c6bad80eb3a68f7bf519d829f07" }
+metal2vulkan-runtime = { git = "https://github.com/awakcon1234/metal2vulkan", rev = "bacc9bf48fb52c6bad80eb3a68f7bf519d829f07" }
+metal2vulkan-air = { git = "https://github.com/awakcon1234/metal2vulkan", rev = "bacc9bf48fb52c6bad80eb3a68f7bf519d829f07" }
