@@ -1495,13 +1495,28 @@ impl Vm {
     /// makes a Unix socket a reparse point, which exFAT and FAT32 do not hold, so QEMU could not
     /// listen in a VM's directory on such a drive. Elsewhere it is [`qmp_socket_in`] the VM's
     /// directory where that path fits, and the same socket outside it where it does not.
+    ///
+    /// WSM: on Windows too, [`QMP_IN_VM_DIR`] set to `1` in reims-ctl's environment or in the
+    /// VM's `extra_env` keeps it [`qmp_socket_in`] the VM's directory, `qmp.sock`, as before
+    /// 2026-12-06: WSM's own tools find the VM's QMP there, and its VMs live on NTFS.
     pub fn qmp_socket_made(&self) -> PathBuf {
         let (runtime, short) = (paths::runtime_dir(), paths::short_runtime_dir());
-        if cfg!(windows) {
+        if cfg!(windows) && !self.qmp_in_vm_dir() {
             qmp_socket_outside(&self.dir, &runtime, &short)
         } else {
             qmp_socket_in(&self.dir, &runtime, &short)
         }
+    }
+
+    /// Whether [`QMP_IN_VM_DIR`] is `1` in reims-ctl's environment or the VM's `extra_env`.
+    fn qmp_in_vm_dir(&self) -> bool {
+        let on = |v: &str| v.trim() == "1";
+        std::env::var(QMP_IN_VM_DIR).is_ok_and(|v| on(&v))
+            || self
+                .config
+                .extra_env
+                .get(QMP_IN_VM_DIR)
+                .is_some_and(|v| on(v))
     }
 
     /// The QMP socket of the VM's QEMU: the one a start makes ([`Vm::qmp_socket_made`]), or
@@ -1516,6 +1531,10 @@ impl Vm {
         })
     }
 }
+
+/// The variable that keeps a VM's QMP socket in its directory on Windows (WSM,
+/// [`Vm::qmp_socket_made`]).
+pub const QMP_IN_VM_DIR: &str = "REIMS_CTL_QMP_IN_VM_DIR";
 
 /// The pid file QEMU writes in a VM's directory while it runs.
 pub fn pidfile_in(dir: &Path) -> PathBuf {
@@ -1963,6 +1982,43 @@ pub(crate) mod tests {
         }
         assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
         bound.unwrap_or_else(|e| panic!("{}: {e}", s.display()));
+    }
+
+    /// WSM: a VM whose `extra_env` sets `REIMS_CTL_QMP_IN_VM_DIR=1` has its QMP socket in its
+    /// directory, `qmp.sock`, on every host; without it, as upstream's: outside it on Windows
+    #[test]
+    fn a_vm_asking_for_it_keeps_its_qmp_socket_in_its_directory() {
+        let mut config: VmConfig = toml::from_str(
+            r#"
+            name = "mac"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.qcow2"
+            [q35]
+            opencore = "opencore.qcow2"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+            "#,
+        )
+        .unwrap();
+        let dir = PathBuf::from("/vms/mac");
+        let plain = Vm {
+            dir: dir.clone(),
+            config: config.clone(),
+        };
+        if std::env::var_os(QMP_IN_VM_DIR).is_none() {
+            assert_eq!(
+                plain.qmp_socket_made().parent() == Some(dir.as_path()),
+                !cfg!(windows)
+            );
+        }
+        config.extra_env.insert(QMP_IN_VM_DIR.into(), "1".into());
+        let asked = Vm {
+            dir: dir.clone(),
+            config,
+        };
+        assert_eq!(asked.qmp_socket_made(), dir.join(OWN_QMP_SOCKET));
     }
 
     /// Two VMs of one name, in two lists of VMs, in directories too long for their own sockets,
