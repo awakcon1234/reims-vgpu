@@ -291,6 +291,8 @@ static void check_displays(void) {
         }
         RvgDisplayCoord at = rvg_graphics_device_cursor_position_at(d, display);
         CHECK(at.x == 0 && at.y == 0);
+        /* Nothing presented: the display's changes are not counted. */
+        CHECK(rvg_graphics_device_display_serial_at(d, display) == 0);
     }
     uint32_t width = 1, height = 1;
     uint8_t pixel[4];

@@ -942,6 +942,20 @@ RvgStatus rvg_graphics_device_read_display_at(RvgGraphicsDevice *device,
 RvgDisplayCoord rvg_graphics_device_cursor_position_at(const RvgGraphicsDevice *device,
                                                        uint32_t display);
 
+// A number that changes whenever what rvg_graphics_device_read_display_at of display `display`
+// reads may have changed (WSM): at each present the display shows, at the device's reset, and as
+// the display's panel goes off or on. A host that reads the display many times a second takes
+// it before each read, and skips a read while the number is the one its last read took: each
+// read is a draw on the GPU and a read-back of the whole frame. 0 says the changes are not
+// counted and every read may differ: while the display shows the guest's scanout (the firmware,
+// the boot, the installer), and for a display at or past the device's count. The display's mode
+// is not counted, so a host still reads now and then whatever the number. On any thread. Calls
+// back: never.
+//
+// # Safety
+// `device` is a live graphics device handle.
+uint64_t rvg_graphics_device_display_serial_at(const RvgGraphicsDevice *device, uint32_t display);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus
