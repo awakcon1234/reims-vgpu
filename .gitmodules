@@ -1,4 +1,4 @@
 [submodule "vendor/qemu"]
 	path = vendor/qemu
 	url = https://github.com/awakcon1234/qemu-reims-vgpu
-	branch = perf
+	branch = wsm
