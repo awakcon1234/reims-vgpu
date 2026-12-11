@@ -53,9 +53,16 @@ struct TestScreen {
     told: Arc<Mutex<Vec<Told>>>,
 }
 
+/// The other rates a test screen lists ([`Screen::rates`]): a guest that took `DISPLAY_RATE` is
+/// offered the first two; the third lies within 0.5 Hz of the first.
+const TEST_RATES: [u32; 3] = [75_000, 120_000, 75_200];
+
 impl Screen for TestScreen {
     fn mode(&self) -> Mode {
         *self.mode.lock()
+    }
+    fn rates(&self) -> Vec<u32> {
+        TEST_RATES.to_vec()
     }
     fn scanout(&self, scanout: Option<Scanout>) {
         self.told.lock().push(Told::Scanout(scanout));
@@ -743,6 +750,106 @@ fn a_guest_that_took_display_scale_is_told_the_screen_s_scale() {
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
     assert_eq!(words, [1, 0, 1, 0, 1, 240, 0, 1280, 800, NEVER_MHZ]);
+}
+
+fn set_display_rate(display: u32, refresh_mhz: u32) -> Vec<u8> {
+    let c = RgfxSetDisplayRate {
+        header: RgfxMsgHeader {
+            r#type: RGFX_CMD_SET_DISPLAY_RATE,
+            ..Default::default()
+        },
+        display,
+        refresh_mhz,
+    };
+    c.as_bytes().to_vec()
+}
+
+/// A host that offers `DISPLAY_RATE` (`FEATURES_EXT` bit 3).
+struct Rates;
+impl Host for Rates {
+    fn raise_interrupt(&self, _vector: u32) {}
+    fn features_ext(&self) -> u32 {
+        RGFX_FEATURE_EXT_DISPLAY_RATE
+    }
+}
+
+/// A guest that took `DISPLAY_RATE` is offered the screen's mode, then its size at each of the
+/// screen's other rates more than 0.5 Hz from the others; the display's refreshes run at the
+/// rate it sets while one is offered at it, at the screen's otherwise, and at the screen's again
+/// after a reset (WSM)
+#[test]
+fn a_guest_that_took_display_rate_is_offered_other_rates_and_paced_at_its_pick() {
+    let mut rig = Rig::with_host(Box::new(Rates));
+    assert_eq!(
+        rig.device.mmio_read(RGFX_REG_FEATURES_EXT.into()),
+        RGFX_FEATURE_EXT_DISPLAY_RATE
+    );
+    rig.device.mmio_write(RGFX_REG_DRIVER_FEATURES_EXT.into(), u32::MAX);
+    assert_eq!(
+        rig.device.mmio_read(RGFX_REG_DRIVER_FEATURES_EXT.into()),
+        RGFX_FEATURE_EXT_DISPLAY_RATE,
+        "only the bits offered and known are taken"
+    );
+    rig.start();
+    let seqno = rig.send(get_displays());
+    let bytes = rig.event().unwrap();
+    let header = RgfxMsgHeader::read_from_prefix(&bytes).unwrap().0;
+    assert_eq!(
+        (header.r#type, header.size, header.seqno),
+        (RGFX_EVT_DISPLAYS, 72, seqno)
+    );
+    let words: Vec<u32> = bytes[16..72]
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        words,
+        [1, 0, 1, 0, 3, 1280, 800, NEVER_MHZ, 1280, 800, 75_000, 1280, 800, 120_000]
+    );
+    let period = |rig: &Rig| {
+        let shared = &rig.device.shared;
+        shared.refresh_period_ns(&shared.displays[0])
+    };
+    assert_eq!(period(&rig), MODE.period_ns(), "the screen's rate before a set");
+    let seqno = rig.send(set_display_rate(0, 120_000));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    assert_eq!(period(&rig), 8_333_333);
+    let seqno = rig.send(set_display_rate(0, 75_200));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    assert_eq!(period(&rig), 13_333_333, "within 0.5 Hz of an offered rate");
+    let seqno = rig.send(set_display_rate(0, 50_000));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    assert_eq!(period(&rig), MODE.period_ns(), "a rate not offered: the screen's");
+    let seqno = rig.send(set_display_rate(1, 120_000));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_NO_DISPLAY));
+    let seqno = rig.send(set_display_rate(0, 120_000));
+    assert_eq!(rig.complete(), (seqno, RGFX_STATUS_OK));
+    rig.device
+        .mmio_write(RGFX_REG_STATUS.into(), RGFX_STATUS_RESET);
+    assert_eq!(rig.device.mmio_read(RGFX_REG_DRIVER_FEATURES_EXT.into()), 0);
+    assert_eq!(period(&rig), MODE.period_ns(), "a reset forgets the rate");
+}
+
+/// A guest that does not take `DISPLAY_RATE` is offered the screen's mode alone, and a host that
+/// does not offer it takes nothing of a `DRIVER_FEATURES_EXT` write (WSM)
+#[test]
+fn without_display_rate_a_display_offers_one_rate() {
+    let mut rig = Rig::with_host(Box::new(Rates));
+    rig.start();
+    rig.send(get_displays());
+    let bytes = rig.event().unwrap();
+    let words: Vec<u32> = bytes[16..48]
+        .chunks(4)
+        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(words, [1, 0, 1, 0, 1, 1280, 800, NEVER_MHZ]);
+    let rig = Rig::new();
+    assert_eq!(rig.device.mmio_read(RGFX_REG_FEATURES_EXT.into()), 0);
+    rig.device.mmio_write(
+        RGFX_REG_DRIVER_FEATURES_EXT.into(),
+        RGFX_FEATURE_EXT_DISPLAY_RATE,
+    );
+    assert_eq!(rig.device.mmio_read(RGFX_REG_DRIVER_FEATURES_EXT.into()), 0);
 }
 
 /// A post whose guest took the record and armed the ring again before the post cleared `armed`

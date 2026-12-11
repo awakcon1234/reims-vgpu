@@ -712,6 +712,32 @@ pub const RGFX_REG_POOL_BASE_HI: u32 = 0x048;
 pub const RGFX_REG_POOL_LENGTH_LO: u32 = 0x04c;
 /// `POOL_LENGTH_HI`, RO: as [`RGFX_REG_POOL_LENGTH_LO`], its high 32 bits.
 pub const RGFX_REG_POOL_LENGTH_HI: u32 = 0x050;
+/// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers, each taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`] ([`RGFX_FEATURE_EXT_DISPLAY_RATE`]). It reads 0 from a host
+/// older than it, as at any offset a host does not know, and a write is ignored. Upstream
+/// reims-vgpu's offset and bits (its `FEATURES_EXT`), of which this tree has `DISPLAY_RATE` alone.
+pub const RGFX_REG_FEATURES_EXT: u32 = 0x058;
+/// `DRIVER_FEATURES_EXT`, RW: the feature bits 64 to 95 the guest's driver took of those
+/// `FEATURES_EXT` offers. A write takes the bits written that `FEATURES_EXT` offers and the host
+/// knows, and a read answers the bits taken. As at `DRIVER_FEATURES_LO`, a write while `STATUS`
+/// reads [`RGFX_STATUS_DRIVER_READY`] is ignored, and a reset clears it. A guest that never
+/// writes it (the option ROM, a kext built before it) gets the wire it had before; a host older
+/// than it reads 0 there and ignores a write.
+pub const RGFX_REG_DRIVER_FEATURES_EXT: u32 = 0x05c;
+/// `FEATURES_EXT` bit 3, feature bit 67, `DISPLAY_RATE`, taken in
+/// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it:
+/// - **Other rates.** A display whose screen lists other refresh rates (`Screen::rates`: a
+///   display with no window lists 75, 90 and 120 Hz) offers its mode again at each of them, after
+///   its mode at the screen's rate, each more than 0.5 Hz from the screen's rate and from the
+///   others.
+/// - **The rate set.** Ring 0 carries [`RGFX_CMD_SET_DISPLAY_RATE`], the rate of the mode the
+///   guest set, which it sends after each `SET_SCANOUT` of a mode. The host paces the display's
+///   refreshes at that rate, its `VBLANK`s and the presents it answers at them among them, while
+///   the display offers a mode at that rate, and at its screen's rate otherwise.
+///
+/// A guest that does not take it is offered its mode at the screen's rate alone, and its display
+/// runs at that rate, as before. Upstream reims-vgpu's bit and command, backported by WSM.
+pub const RGFX_FEATURE_EXT_DISPLAY_RATE: u32 = 1 << 3;
 /// What `MAGIC` reads: "RGFX", little-endian.
 pub const RGFX_MAGIC: u32 = 0x5846_4752;
 /// What `VERSION` reads: the wire's version, which every change a guest built before it would
@@ -932,6 +958,10 @@ pub const RGFX_CMD_CURSOR_COLOR: u32 = 10;
 /// Command `SCROLL_DEVICES` ([`RgfxScrollDevices`]), where the guest took
 /// [`RGFX_FEATURE_POINTER_MOTION`]: not answered.
 pub const RGFX_CMD_SCROLL_DEVICES: u32 = 11;
+/// Command `SET_DISPLAY_RATE` ([`RgfxSetDisplayRate`]), where the guest took
+/// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]: answered by [`RGFX_EVT_COMPLETE`]. 12 is upstream's
+/// `HIDDEN_PLACES`, which this tree does not have.
+pub const RGFX_CMD_SET_DISPLAY_RATE: u32 = 13;
 /// Event `COMPLETE` ([`RgfxComplete`]): a command's answer, with its `seqno`.
 pub const RGFX_EVT_COMPLETE: u32 = 0x100;
 /// Event `DISPLAYS` ([`RgfxDisplays`]): `GET_DISPLAYS`'s answer, with its `seqno`.
@@ -1773,6 +1803,24 @@ pub struct RgfxSetDisplayPower {
     pub on: u32,
 }
 
+/// `SET_DISPLAY_RATE`: the mode the guest set on display `display` runs at `refresh_mhz`
+/// thousandths of a hertz, a rate of a mode the display offered it
+/// ([`RGFX_FEATURE_EXT_DISPLAY_RATE`]). The guest sends it after each `SET_SCANOUT` of a mode.
+/// The host paces the display's refreshes at that rate while the display offers a mode at it, and
+/// at its screen's rate otherwise; a reset forgets it.
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct RgfxSetDisplayRate {
+    /// [`RGFX_CMD_SET_DISPLAY_RATE`].
+    pub header: RgfxMsgHeader,
+    /// The display's id.
+    pub display: u32,
+    /// The rate of the mode set, in thousandths of a hertz.
+    pub refresh_mhz: u32,
+}
+
 /// `DISPLAY_BOUNDS`: display `display` lies at (`min_x`, `min_y`) up to (`max_x`, `max_y`), the
 /// corner past it, of the guest's desktop: WindowServer's global space, in points, where the
 /// guest arranged its displays (the x86-64 kext's framebuffer's `getBoundingRect`). The guest
@@ -2279,6 +2327,7 @@ const _: () = {
     assert!(offset_of!(RgfxPointerMotion, wheel) == 24);
     assert!(offset_of!(RgfxPointerMotion, buttons) == 28);
     assert!(size_of::<RgfxScrollDevices>() == 24);
+    assert!(size_of::<RgfxSetDisplayRate>() == 24);
     assert!(size_of::<RgfxScroll>() == 32);
     assert!(offset_of!(RgfxScroll, fine_up) == 24);
     assert!(size_of::<RgfxDisplayBounds>() == 40);

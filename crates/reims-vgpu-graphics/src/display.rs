@@ -170,6 +170,13 @@ pub trait Screen: Send + Sync + 'static {
     /// refresh, where a change is told to the guest.
     fn mode(&self) -> Mode;
 
+    /// The display's other refresh rates, in thousandths of a hertz, which a guest that took
+    /// `RGFX_FEATURE_EXT_DISPLAY_RATE` is offered its mode at too, and may set
+    /// (`SET_DISPLAY_RATE`). The default is none: the mode's rate alone.
+    fn rates(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
     /// The guest set the pixels the display shows, or blanked it (`None`). The screen shows
     /// them at once, and then at each refresh ([`Screen::present`]), across the device's resets,
     /// until the guest sets others.

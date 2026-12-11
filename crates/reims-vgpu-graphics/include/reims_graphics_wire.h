@@ -1835,6 +1835,35 @@
 // `POOL_LENGTH_HI`, RO: as [`RGFX_REG_POOL_LENGTH_LO`], its high 32 bits.
 #define RGFX_REG_POOL_LENGTH_HI 80
 
+// `FEATURES_EXT`, RO: feature bits 64 to 95 the host offers, each taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`] ([`RGFX_FEATURE_EXT_DISPLAY_RATE`]). It reads 0 from a host
+// older than it, as at any offset a host does not know, and a write is ignored. Upstream
+// reims-vgpu's offset and bits (its `FEATURES_EXT`), of which this tree has `DISPLAY_RATE` alone.
+#define RGFX_REG_FEATURES_EXT 88
+
+// `DRIVER_FEATURES_EXT`, RW: the feature bits 64 to 95 the guest's driver took of those
+// `FEATURES_EXT` offers. A write takes the bits written that `FEATURES_EXT` offers and the host
+// knows, and a read answers the bits taken. As at `DRIVER_FEATURES_LO`, a write while `STATUS`
+// reads [`RGFX_STATUS_DRIVER_READY`] is ignored, and a reset clears it. A guest that never
+// writes it (the option ROM, a kext built before it) gets the wire it had before; a host older
+// than it reads 0 there and ignores a write.
+#define RGFX_REG_DRIVER_FEATURES_EXT 92
+
+// `FEATURES_EXT` bit 3, feature bit 67, `DISPLAY_RATE`, taken in
+// [`RGFX_REG_DRIVER_FEATURES_EXT`]. Where the guest took it:
+// - **Other rates.** A display whose screen lists other refresh rates (`Screen::rates`: a
+//   display with no window lists 75, 90 and 120 Hz) offers its mode again at each of them, after
+//   its mode at the screen's rate, each more than 0.5 Hz from the screen's rate and from the
+//   others.
+// - **The rate set.** Ring 0 carries [`RGFX_CMD_SET_DISPLAY_RATE`], the rate of the mode the
+//   guest set, which it sends after each `SET_SCANOUT` of a mode. The host paces the display's
+//   refreshes at that rate, its `VBLANK`s and the presents it answers at them among them, while
+//   the display offers a mode at that rate, and at its screen's rate otherwise.
+//
+// A guest that does not take it is offered its mode at the screen's rate alone, and its display
+// runs at that rate, as before. Upstream reims-vgpu's bit and command, backported by WSM.
+#define RGFX_FEATURE_EXT_DISPLAY_RATE (1 << 3)
+
 // What `MAGIC` reads: "RGFX", little-endian.
 #define RGFX_MAGIC 1481000786
 
@@ -2031,6 +2060,11 @@
 // Command `SCROLL_DEVICES` ([`RgfxScrollDevices`]), where the guest took
 // [`RGFX_FEATURE_POINTER_MOTION`]: not answered.
 #define RGFX_CMD_SCROLL_DEVICES 11
+
+// Command `SET_DISPLAY_RATE` ([`RgfxSetDisplayRate`]), where the guest took
+// [`RGFX_FEATURE_EXT_DISPLAY_RATE`]: answered by [`RGFX_EVT_COMPLETE`]. 12 is upstream's
+// `HIDDEN_PLACES`, which this tree does not have.
+#define RGFX_CMD_SET_DISPLAY_RATE 13
 
 // Event `COMPLETE` ([`RgfxComplete`]): a command's answer, with its `seqno`.
 #define RGFX_EVT_COMPLETE 256
@@ -8104,6 +8138,20 @@ typedef struct {
   // Whether the panel is on: 0 turns it off.
   uint32_t on;
 } RgfxSetDisplayPower;
+
+// `SET_DISPLAY_RATE`: the mode the guest set on display `display` runs at `refresh_mhz`
+// thousandths of a hertz, a rate of a mode the display offered it
+// ([`RGFX_FEATURE_EXT_DISPLAY_RATE`]). The guest sends it after each `SET_SCANOUT` of a mode.
+// The host paces the display's refreshes at that rate while the display offers a mode at it, and
+// at its screen's rate otherwise; a reset forgets it.
+typedef struct {
+  // [`RGFX_CMD_SET_DISPLAY_RATE`].
+  RgfxMsgHeader header;
+  // The display's id.
+  uint32_t display;
+  // The rate of the mode set, in thousandths of a hertz.
+  uint32_t refresh_mhz;
+} RgfxSetDisplayRate;
 
 // `SET_SCANOUT`: the display shows `height` rows of `width` BGRA8 pixels, each row `stride`
 // bytes after the one before, from `offset` in the region. A `width` of 0 blanks the display.

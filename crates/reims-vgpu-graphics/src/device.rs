@@ -346,6 +346,10 @@ impl Room {
 /// ring.
 const MIN_QUEUE_RING_DATA: u64 = 4096;
 
+/// The feature bits 64 to 95 whose meaning the host knows, which a `DRIVER_FEATURES_EXT` write may
+/// take: `RGFX_FEATURE_EXT_DISPLAY_RATE`.
+pub(crate) const KNOWN_EXT_FEATURES: u32 = RGFX_FEATURE_EXT_DISPLAY_RATE;
+
 /// The feature bits whose meaning the host knows, which a `DRIVER_FEATURES` write may take:
 /// `RGFX_FEATURE_*`, bits 0 to 9 and 11 to 63.
 const KNOWN_FEATURES: u64 = (RGFX_FEATURE_SURFACE_PAGES
@@ -601,6 +605,12 @@ pub trait Host: Send + Sync + 'static {
     /// `RGFX_FEATURE_*` the host carries out. The default is none, for a host with no stage-3
     /// decoder.
     fn features(&self) -> u64 {
+        0
+    }
+
+    /// The device's feature bits 64 to 95, which `FEATURES_EXT` reads: the `RGFX_FEATURE_EXT_*`
+    /// the host carries out ([`KNOWN_EXT_FEATURES`]). The default is none.
+    fn features_ext(&self) -> u32 {
         0
     }
 
@@ -1096,6 +1106,10 @@ pub(crate) struct Shared {
     /// `DRIVER_FEATURES`: the feature bits the guest's driver took, each one the host offers and
     /// knows ([`KNOWN_FEATURES`]); 0 from a reset to the driver's write.
     driver_features: AtomicU64,
+    /// `DRIVER_FEATURES_EXT`: the feature bits 64 to 95 the guest's driver took, each one the
+    /// host offers ([`Host::features_ext`]) and knows ([`KNOWN_EXT_FEATURES`]); 0 from a reset to
+    /// the driver's write.
+    driver_features_ext: AtomicU32,
     /// Moved on at each reset: work begun before one drops what it would send.
     epoch: AtomicU64,
     /// A reset the host has not been told of yet ([`Host::device_reset`]): set with the control
@@ -1803,6 +1817,10 @@ pub(crate) struct DisplayState {
     refreshes: u64,
     /// The mode the guest was last told, in a `DISPLAYS` or a `DISPLAY_CHANGED`'s wake.
     pub(crate) told: Option<Mode>,
+    /// The rate of the mode the guest set, in thousandths of a hertz, as its last
+    /// `SET_DISPLAY_RATE` named it: the display's refreshes run at it while it offers a mode at
+    /// it (`Shared::refresh_period_ns`).
+    pub(crate) rate_mhz: Option<u32>,
     /// A `DISPLAY_CHANGED` is owed.
     changed: bool,
     /// The cursor's image as the guest's last `SET_CURSOR` set it, straight RGBA, before its
@@ -1871,6 +1889,7 @@ impl Device {
             region,
             status: AtomicU32::new(RGFX_STATUS_RESET),
             driver_features: AtomicU64::new(0),
+            driver_features_ext: AtomicU32::new(0),
             epoch: AtomicU64::new(0),
             reset_owed: AtomicBool::new(false),
             ending: AtomicBool::new(false),
@@ -2025,6 +2044,10 @@ impl Device {
             RGFX_REG_POOL_BASE_HI => (pool().0 >> 32) as u32,
             RGFX_REG_POOL_LENGTH_LO => (pool().1 & 0xffff_ffff) as u32,
             RGFX_REG_POOL_LENGTH_HI => (pool().1 >> 32) as u32,
+            RGFX_REG_FEATURES_EXT => self.shared.host.features_ext() & KNOWN_EXT_FEATURES,
+            RGFX_REG_DRIVER_FEATURES_EXT => {
+                self.shared.driver_features_ext.load(Ordering::Acquire)
+            }
             _ => 0,
         }
     }
@@ -2041,6 +2064,7 @@ impl Device {
             RGFX_REG_STATUS if value == RGFX_STATUS_RESET => self.reset(),
             RGFX_REG_DRIVER_FEATURES_LO => self.shared.take_driver_features(0, value),
             RGFX_REG_DRIVER_FEATURES_HI => self.shared.take_driver_features(32, value),
+            RGFX_REG_DRIVER_FEATURES_EXT => self.shared.take_driver_features_ext(value),
             RGFX_REG_STATUS if value == RGFX_STATUS_DRIVER_READY => {
                 // The features are fixed from here (`take_driver_features`): the host has them
                 // before the first message the device takes.
@@ -2580,6 +2604,7 @@ impl Shared {
     fn reset(&self) {
         self.status.store(RGFX_STATUS_RESET, Ordering::Release);
         self.driver_features.store(0, Ordering::Release);
+        self.driver_features_ext.store(0, Ordering::Release);
         // No page is any context's: the kext binds them again as its contexts open.
         for page in &self.pages {
             page.store(0, Ordering::Release);
@@ -2685,6 +2710,21 @@ impl Shared {
     /// Whether the guest's driver took `feature`.
     pub(crate) fn driver_took(&self, feature: u64) -> bool {
         self.driver_features.load(Ordering::Acquire) & feature != 0
+    }
+
+    /// Whether the guest's driver took `feature`, a bit of `FEATURES_EXT`, since the last reset.
+    pub(crate) fn driver_took_ext(&self, feature: u32) -> bool {
+        self.driver_features_ext.load(Ordering::Acquire) & feature != 0
+    }
+
+    /// A `DRIVER_FEATURES_EXT` write: the bits taken become those of `value` the host offers and
+    /// knows. Ignored once the driver is ready, as `DRIVER_FEATURES_LO` and `_HI` are.
+    fn take_driver_features_ext(&self, value: u32) {
+        if self.status.load(Ordering::Acquire) == RGFX_STATUS_DRIVER_READY {
+            return;
+        }
+        let taken = value & self.host.features_ext() & KNOWN_EXT_FEATURES;
+        self.driver_features_ext.store(taken, Ordering::Release);
     }
 
     /// How many displays the device has: 1 to [`RGFX_DISPLAYS_MAX`], fixed at its make.
@@ -3166,6 +3206,37 @@ impl Shared {
     /// scanout room on a device of more than one display ([`offered_in_room`]).
     pub(crate) fn offered_mode(&self, display: &Display) -> Mode {
         offered_in_room(display.screen.mode(), self.display_count())
+    }
+
+    /// The modes `display` offers its guest now: its mode ([`Self::offered_mode`]) first, then,
+    /// where the guest took `RGFX_FEATURE_EXT_DISPLAY_RATE`, the same size again at each of its
+    /// screen's other rates ([`Screen::rates`]) more than 0.5 Hz from the first's and from the
+    /// others, in the screen's order.
+    pub(crate) fn offered_modes(&self, display: &Display) -> Vec<Mode> {
+        let mode = self.offered_mode(display);
+        let mut modes = vec![mode];
+        if self.driver_took_ext(RGFX_FEATURE_EXT_DISPLAY_RATE) {
+            for rate in display.screen.rates() {
+                if rate > 0 && modes.iter().all(|m| m.refresh_mhz.abs_diff(rate) > 500) {
+                    modes.push(Mode {
+                        refresh_mhz: rate,
+                        ..mode
+                    });
+                }
+            }
+        }
+        modes
+    }
+
+    /// The time between `display`'s refreshes, in nanoseconds: the period of the rate the guest
+    /// set (`SET_DISPLAY_RATE`) while the display offers a mode at it (within 0.5 Hz), and
+    /// otherwise of its mode ([`Self::offered_mode`]).
+    pub(crate) fn refresh_period_ns(&self, display: &Display) -> u64 {
+        let modes = self.offered_modes(display);
+        let rate = display.state.lock().rate_mhz;
+        rate.and_then(|rate| modes.iter().find(|m| m.refresh_mhz.abs_diff(rate) <= 500))
+            .unwrap_or(&modes[0])
+            .period_ns()
     }
 
     /// Whether `len` bytes at `offset` lie in display `id`'s scanout room
@@ -5044,14 +5115,14 @@ impl Shared {
     /// Display `display`'s refresh thread (the module doc): a refresh at each tick of its grid
     /// ([`RefreshGrid`]), stamped with the tick's time however late the thread woke for it.
     fn refresh_thread(&self, display: u32) {
-        let Some(screen) = self.displays.get(display as usize).map(|d| &d.screen) else {
+        let Some(shown) = self.displays.get(display as usize) else {
             return;
         };
         let mut grid = RefreshGrid::new(now_ns());
         let part = u64::try_from(REFRESH_SLEEP_PART.as_nanos()).unwrap_or(u64::MAX);
         while !self.ending() {
             let now = now_ns();
-            let tick = grid.next(screen.mode().period_ns(), now);
+            let tick = grid.next(self.refresh_period_ns(shown), now);
             let mut left = tick.saturating_sub(now);
             while left > part {
                 std::thread::sleep(REFRESH_SLEEP_PART);

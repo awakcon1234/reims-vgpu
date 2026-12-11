@@ -75,6 +75,7 @@ use reims_vgpu_graphics::wire::{
     RGFX_FEATURE_CB_SUBMITTED, RGFX_FEATURE_COMMIT_ORDER, RGFX_FEATURE_CURSOR_COLOR,
     RGFX_FEATURE_DISPLAY_COLOR, RGFX_FEATURE_DISPLAY_POWER, RGFX_FEATURE_DISPLAY_SCALE,
     RGFX_FEATURE_DOORBELL_ASKS, RGFX_FEATURE_DOORBELL_PAGES, RGFX_FEATURE_DYNAMIC_LIBRARIES,
+    RGFX_FEATURE_EXT_DISPLAY_RATE,
     RGFX_FEATURE_FUNCTION_POINTERS, RGFX_FEATURE_GUEST_TIMES, RGFX_FEATURE_HEAP_OVER_PAGES,
     RGFX_FEATURE_HOST_TIME, RGFX_FEATURE_ICB_SLOTS, RGFX_FEATURE_ICB_SLOTS_IN_PAGES,
     RGFX_FEATURE_IMPORT_ADDRESSES, RGFX_FEATURE_IMPORT_ADDRESSES_LATER,
@@ -411,6 +412,12 @@ fn cache_budget(own_memory: u64, unified: bool) -> u64 {
         own_memory / 3 * 2
     }
 }
+
+/// The other rates a display without a window offers a guest that takes `DISPLAY_RATE`, in
+/// thousandths of a hertz (WSM): its host reads it over VNC, and its stream runs up to 120 frames
+/// a second, so the guest may render at these too. The mode's own rate, 60 Hz, stays the first
+/// and preferred one.
+const HEADLESS_RATES: [u32; 3] = [75_000, 90_000, 120_000];
 
 /// The mode a display offers before its window has a size, and without a window: no screen
 /// shows it, so it has no scale.
@@ -4483,6 +4490,12 @@ impl<P: ApiPlatform> Host for CallbackHost<P> {
         self.features
     }
 
+    /// Every host offers a display's other rates, and paces it at the one the guest sets
+    /// (`DISPLAY_RATE`).
+    fn features_ext(&self) -> u32 {
+        RGFX_FEATURE_EXT_DISPLAY_RATE
+    }
+
     fn features_with_16k_pages(&self) -> u64 {
         self.features_16k
     }
@@ -5134,6 +5147,10 @@ impl Screen for HeadlessScreen {
         FALLBACK_MODE
     }
 
+    fn rates(&self) -> Vec<u32> {
+        HEADLESS_RATES.to_vec()
+    }
+
     fn scanout(&self, scanout: Option<Scanout>) {
         *self.shown.scanout.lock() = scanout;
     }
@@ -5162,6 +5179,10 @@ struct SharedScreen {
 impl Screen for SharedScreen {
     fn mode(&self) -> Mode {
         self.screen.mode()
+    }
+
+    fn rates(&self) -> Vec<u32> {
+        self.screen.rates()
     }
 
     fn scanout(&self, scanout: Option<Scanout>) {
