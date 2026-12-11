@@ -114,6 +114,12 @@ through ninja at its default, to the same binary. configure fetches meson subpro
 
 ## What vendor/qemu carries
 
+In WSM's reims-vgpu, `vendor/qemu` is
+[awakcon1234/qemu-reims-vgpu](https://github.com/awakcon1234/qemu-reims-vgpu), branch `wsm`: the
+upstream branch described here, at `c143c2f437`, with WSM's patches on top (WHPX on Windows 10,
+the VNC server's and the display reads' timing for guests at up to 120 Hz, damage-only console
+updates, and reads skipped while a display's serial holds).
+
 `vendor/qemu` is upstream QEMU with these commits on top, on branch
 `steelbrain/reims-vgpu-rebase-2`: upstream master at `e9fa1f66f0` (a merge
 into staging of 2026-11-13) with the commits of branch `steelbrain/reims-vgpu`

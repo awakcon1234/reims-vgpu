@@ -2,7 +2,7 @@
 # Windows lacks, then that script, in MSYS2's CLANG64 shell.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-Yes] [-DryRun] [-Checkout DIR] [-Channel stable|development]
-#   irm https://raw.githubusercontent.com/steelbrain/reims-vgpu/master/scripts/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/awakcon1234/reims-vgpu/wsm/scripts/install.ps1 | iex
 #
 # On Windows 10 or 11 on x86-64, it:
 #   1. installs MSYS2 (into C:\msys64) and Git for Windows with winget, where they are missing:
@@ -10,8 +10,9 @@
 #   2. turns on the Windows Hypervisor Platform, the optional feature VMs run on, where it is
 #      off: that step alone runs as an administrator (Windows asks), and Windows needs a restart
 #      before a VM starts;
-#   3. clones the repository into DIR (default %USERPROFILE%\reims-vgpu, the stable channel's
-#      master branch) where it is not run from a checkout of it;
+#   3. clones the repository (WSM's, awakcon1234/reims-vgpu) into DIR (default
+#      %USERPROFILE%\reims-vgpu, the stable channel's wsm branch) where it is not run from a
+#      checkout of it;
 #   4. runs scripts/install-ctl.sh there in MSYS2's CLANG64 shell, which installs CLANG64's
 #      packages and rustup where they are missing, builds the library and QEMU, and installs
 #      QEMU, reims-ctl and reims-util in your profile (install-ctl.sh --help).
@@ -34,7 +35,7 @@ param(
     [string]$Msys2 = "C:\msys64"
 )
 $ErrorActionPreference = "Stop"
-$Repo = "https://github.com/steelbrain/reims-vgpu"
+$Repo = "https://github.com/awakcon1234/reims-vgpu"
 
 function Say($m) { Write-Host "==> $m" -ForegroundColor White }
 function Warn($m) { Write-Host "warning: $m" -ForegroundColor Yellow }
@@ -130,7 +131,7 @@ if ($Checkout -eq "") {
 if ($Checkout -match "\s") {
     Die "$Checkout has a space in its path, which QEMU's build refuses: give a folder without spaces with -Checkout, such as $(Join-Path "$env:SystemDrive\" "reims-vgpu")"
 }
-$branch = if ($Channel -eq "development") { "development" } else { "master" }
+$branch = if ($Channel -eq "development") { "development" } else { "wsm" }
 if (Test-Path (Join-Path $Checkout "scripts\install-ctl.sh")) {
     Say "The checkout is $Checkout"
 } else {

@@ -1,5 +1,11 @@
 # reims-vgpu
 
+> **WSM's maintained version.** This is the reims-vgpu that [WSM](https://github.com/awakcon1234/wsm)
+> runs, based on [steelbrain/reims-vgpu](https://github.com/steelbrain/reims-vgpu) with WSM's changes
+> on top (branch `wsm`). Its QEMU is
+> [awakcon1234/qemu-reims-vgpu](https://github.com/awakcon1234/qemu-reims-vgpu) and its metal2vulkan
+> [awakcon1234/metal2vulkan](https://github.com/awakcon1234/metal2vulkan), each on branch `wsm`.
+
 [![License: GPL-2.0-or-later OR LGPL-3.0-or-later](https://img.shields.io/badge/License-GPL--2.0--or--later%20OR%20LGPL--3.0--or--later-blue.svg)](LICENSE) [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/D2AM9mrDgs)
 
 > **Beta.** reims-vgpu has largely stabilized. We're now working through differences between
@@ -68,8 +74,8 @@ on Mesa's KosmicKrisp, from Homebrew's `mesa`) and QEMU on it, installs QEMU int
 [reims-util](https://github.com/steelbrain/reims-util) beside it; where arm64 VMs run, it installs
 `reims-restore` beside it and downloads [Ambrosia](https://github.com/steelbrain/ambrosia)'s
 release, which `reims-ctl` checks against the hash it pins. `vendor/qemu` is
-fetched from its public repository (`steelbrain/qemu-reims-vgpu`), at the commit this checkout
-pins, and Cargo fetches metal2vulkan from its public repository, at the commit the workspace's
+fetched from WSM's repository of it (`awakcon1234/qemu-reims-vgpu`), at the commit this checkout
+pins, and Cargo fetches metal2vulkan from WSM's (`awakcon1234/metal2vulkan`), at the commit the workspace's
 `Cargo.toml` names. On Linux it also writes `~/.local/share/applications/reims-vgpu.desktop`, a
 hidden app entry for the VMs' windows, so GNOME can remember your answer when it asks whether a
 window may take its shortcuts; it leaves alone a file there it didn't write.
@@ -78,7 +84,7 @@ window may take its shortcuts; it leaves alone a file there it didn't write.
 On Windows, open PowerShell and run:
 
 ```powershell
-irm https://raw.githubusercontent.com/steelbrain/reims-vgpu/master/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/awakcon1234/reims-vgpu/wsm/scripts/install.ps1 | iex
 ```
 
 It installs MSYS2 and Git for Windows with winget if you don't have them, turns on the Windows
@@ -96,7 +102,7 @@ newer than Linux's. The guest's H.264 and HEVC video decodes on your GPU there t
 driver for Direct3D 12, which the install adds from MSYS2. Encoding doesn't use your GPU on Windows
 yet, whichever GPU you have, so the guest encodes video in software there.
 
-Prebuilt archives are on the [releases page](https://github.com/steelbrain/reims-vgpu/releases),
+Upstream's prebuilt archives are on its [releases page](https://github.com/steelbrain/reims-vgpu/releases),
 but building from source with `scripts/install-ctl.sh` is still the supported way to install.
 
 ### Set up a VM
@@ -247,14 +253,16 @@ maximized, you get the largest 16:9 picture that fits, centred between black bar
   guest's Metal calls into its command stream. `guest/prebuilt` holds the built set, which
   reims-ctl puts in each VM's OpenCore image.
 - QEMU: `vendor/qemu` tracks
-  [`steelbrain/qemu-reims-vgpu@steelbrain/reims-vgpu-rebase-2`](https://github.com/steelbrain/qemu-reims-vgpu/tree/steelbrain/reims-vgpu-rebase-2):
+  [`awakcon1234/qemu-reims-vgpu@wsm`](https://github.com/awakcon1234/qemu-reims-vgpu/tree/wsm),
+  upstream's `steelbrain/qemu-reims-vgpu@steelbrain/reims-vgpu-rebase-2` with WSM's patches:
   `reims-graphics-pci` in C on the C API, which finds the library through pkg-config and links it
   statically.
 - The option ROM: `firmware/`, the device's UEFI driver, in C, which the guest's firmware runs.
   `firmware/prebuilt` holds the built ROM, which reims-ctl gives the device. `firmware/ambrosia`
   is the device's driver module for Ambrosia, which gives an arm64 guest's firmware an early
   console on the device, with our configuration of Ambrosia and the check of a guest's boot on it.
-- The Vulkan platform's runtime: metal2vulkan's public repository, at the commit the workspace's
+- The Vulkan platform's runtime: metal2vulkan from WSM's repository of it
+  (`awakcon1234/metal2vulkan`, branch `wsm`), at the commit the workspace's
   `Cargo.toml` names.
 - VMs: `reims-ctl` (`crates/reims-ctl`) creates, boots and manages them.
 
@@ -263,7 +271,7 @@ maximized, you get the largest 16:9 picture that fits, centred between black bar
 The reims-graphics device (PCI `1234:5247`) and everything on both sides of it are ours. In the
 guest, our kexts drive the device, and our Metal bundle turns macOS's Metal calls into the
 device's command stream. On the host, QEMU's `reims-graphics-pci` hands that stream to the
-library, which runs it on Vulkan through [`metal2vulkan`](https://github.com/steelbrain/metal2vulkan)
+library, which runs it on Vulkan through [`metal2vulkan`](https://github.com/awakcon1234/metal2vulkan)
 and draws the guest's display into a window of its own. On a Mac the library runs on Vulkan too,
 on Mesa's KosmicKrisp driver rather than on Metal, and the guest's side is built there. x86-64 VMs
 run on Linux and Windows hosts, and arm64 VMs under HVF on Apple silicon Macs, under KVM on arm64
