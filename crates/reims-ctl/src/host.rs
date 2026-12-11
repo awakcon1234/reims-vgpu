@@ -14,7 +14,16 @@
 //!   macOS 27.2.1 booted to its desktop on Windows 11, on an Intel Core i7-12700H with an RTX
 //!   3060 Laptop GPU; the lab has run none there (docs/qemu.md, "arm64 guests").
 //!
+//! - Windows on arm64: [`Profile::Q35X86_64`] emulated by QEMU's TCG. Its Hypervisor Platform runs
+//!   arm64 guests alone, and macOS for arm64 runs on Apple's hardware alone, so the x86-64 guest is
+//!   emulated: several times slower than on WHPX. reims-ctl and its QEMU are x86-64 binaries there,
+//!   run by Windows' x64 emulation, so the host's own architecture is asked at run time
+//!   ([`Host::current`]).
+//!
 //! Any other host runs none ([`UNSUPPORTED`]).
+//!
+//! `REIMS_ACCEL=tcg` runs a q35 VM on TCG on any host, for a host whose hypervisor refuses VMs
+//! and to try the arm64 hosts' path on an x86-64 one.
 //!
 //! Another host or guest architecture is another profile (x86-64 guests on an Intel Mac would be
 //! `q35` on HVF, without the memfd RAM only Linux has): add it here and in `qemu.rs`.
@@ -24,7 +33,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// What reims-ctl tells a host it runs no VMs on, for a create or a start there.
-pub const UNSUPPORTED: &str = "reims-ctl runs x86-64 VMs on Linux and Windows x86-64 hosts, \
+pub const UNSUPPORTED: &str = "reims-ctl runs x86-64 VMs on Linux and Windows hosts, \
                                and arm64 VMs on arm64 Macs, arm64 Linux, and x86-64 Linux and Windows";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +68,7 @@ impl Host {
         } else {
             Os::Other
         };
-        let arch = if cfg!(target_arch = "aarch64") {
+        let arch = if cfg!(target_arch = "aarch64") || crate::os::native_arm64() {
             Arch::Aarch64
         } else if cfg!(target_arch = "x86_64") {
             Arch::X86_64
@@ -459,6 +468,7 @@ impl Profile {
     pub fn supported_on(host: Host) -> &'static [Profile] {
         match (host.os, host.arch) {
             (Os::Linux | Os::Windows, Arch::X86_64) => &[Profile::Q35X86_64, Profile::VmappleArm64],
+            (Os::Windows, Arch::Aarch64) => &[Profile::Q35X86_64],
             (Os::Mac | Os::Linux, Arch::Aarch64) => &[Profile::VmappleArm64],
             _ => &[],
         }
@@ -475,6 +485,7 @@ impl Profile {
     pub fn describe(self, host: Host) -> &'static str {
         match (self, self.accel(host)) {
             (Profile::Q35X86_64, "whpx") => "x86-64 macOS guest (q35 and OpenCore, WHPX)",
+            (Profile::Q35X86_64, "tcg") => "x86-64 macOS guest (q35 and OpenCore, emulated by TCG)",
             (Profile::Q35X86_64, _) => "x86-64 macOS guest (q35 and OpenCore, KVM)",
             (Profile::VmappleArm64, "hvf") => "arm64 macOS guest (vmapple and Ambrosia, HVF)",
             (Profile::VmappleArm64, "kvm") => "arm64 macOS guest (vmapple and Ambrosia, KVM)",
@@ -496,9 +507,12 @@ impl Profile {
 
     /// The accelerator on `host`: for an x86-64 guest KVM, and on Windows the Windows Hypervisor
     /// Platform; for an arm64 guest Hypervisor.framework on a Mac, KVM on arm64 Linux, and TCG,
-    /// QEMU's emulation, on an x86-64 host.
+    /// QEMU's emulation, on an x86-64 host. An x86-64 guest runs on TCG on Windows on arm64, and on
+    /// any host where `REIMS_ACCEL=tcg` asks for it (the module doc).
     pub fn accel(self, host: Host) -> &'static str {
         match (self, host.os, host.arch) {
+            (Profile::Q35X86_64, ..) if tcg_asked() => "tcg",
+            (Profile::Q35X86_64, Os::Windows, Arch::Aarch64) => "tcg",
             (Profile::Q35X86_64, Os::Windows, _) => "whpx",
             (Profile::Q35X86_64, ..) => "kvm",
             (Profile::VmappleArm64, Os::Mac, _) => "hvf",
@@ -514,6 +528,9 @@ impl Profile {
         match (self, self.accel(host)) {
             (Profile::VmappleArm64, "hvf") => "hvf,kernel-irqchip=on",
             (Profile::VmappleArm64, "tcg") => "tcg,thread=multi",
+            // A thread for each vCPU, and room for 1 GiB of translated code: macOS's kernel and
+            // apps fill the default cache within seconds, and each refill translates again.
+            (Profile::Q35X86_64, "tcg") => "tcg,thread=multi,tb-size=1024",
             (_, accel) => accel,
         }
     }
@@ -544,6 +561,11 @@ impl Profile {
     pub fn gpu_choice(self, host: Host) -> bool {
         matches!(host.os, Os::Linux | Os::Windows)
     }
+}
+
+/// Whether `REIMS_ACCEL=tcg` asks for TCG over the host's hypervisor (the module doc).
+fn tcg_asked() -> bool {
+    std::env::var("REIMS_ACCEL").is_ok_and(|v| v.trim().eq_ignore_ascii_case("tcg"))
 }
 
 impl fmt::Display for Profile {
@@ -855,13 +877,25 @@ pub(crate) mod tests {
                 "qemu-system-aarch64"
             }
         );
-        for (os, arch) in [
-            (Os::Mac, Arch::X86_64),
-            (Os::Windows, Arch::Aarch64),
-            (Os::Other, Arch::Aarch64),
-        ] {
+        for (os, arch) in [(Os::Mac, Arch::X86_64), (Os::Other, Arch::Aarch64)] {
             assert_eq!(Host { os, arch }.default_profile(), None, "{os:?} {arch:?}");
         }
+    }
+
+    /// Windows on arm64 runs x86-64 guests emulated by TCG, a thread for each vCPU.
+    #[test]
+    fn windows_on_arm64_runs_x86_64_vms_on_tcg() {
+        let windows = Host {
+            os: Os::Windows,
+            arch: Arch::Aarch64,
+        };
+        let q35 = Profile::Q35X86_64;
+        assert_eq!(Profile::supported_on(windows), [q35]);
+        assert_eq!(windows.default_profile(), Some(q35));
+        assert_eq!(q35.accel(windows), "tcg");
+        assert_eq!(q35.accel_arg(windows), "tcg,thread=multi,tb-size=1024");
+        assert!(q35.describe(windows).ends_with("emulated by TCG)"));
+        assert_eq!(windows.to_string(), "Windows on arm64");
     }
 
     /// Windows on x86-64 runs x86-64 guests on WHPX and arm64 guests under TCG, each in RAM of a

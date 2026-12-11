@@ -416,6 +416,12 @@ pub fn install_script(_shell: &Path, script: &Path) -> Result<Command> {
     Ok(c)
 }
 
+/// Whether the host runs on an arm64 CPU under an x86-64 build's emulation: Windows' question
+/// (os/windows.rs); an arm64 build answers it at compile time here.
+pub fn native_arm64() -> bool {
+    false
+}
+
 /// Both: the backend [`crate::qemu::sound_routing`] routes by the host's devices, DirectSound, is
 /// Windows's.
 pub fn sound_devices() -> super::SoundDevices {

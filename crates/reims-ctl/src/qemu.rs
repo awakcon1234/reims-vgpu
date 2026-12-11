@@ -406,7 +406,7 @@ fn q35(vm: &Vm, ctx: &Ctx, a: &mut Vec<String>) -> Result<()> {
     let accel = if c.profile.accel(ctx.host) == "whpx" && ctx.whpx_nested_virt_off {
         "whpx,nested-virt=off"
     } else {
-        c.profile.accel(ctx.host)
+        c.profile.accel_arg(ctx.host)
     };
     push(&["-accel", accel, "-m", &mem]);
     // On a host whose CPU lacks AVX2, a VM on reims-ctl's own model runs on a model the host's CPU
