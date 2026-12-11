@@ -112,6 +112,20 @@ impl<P: ApiPlatform> DisplayRead<P> {
         }
     }
 
+    /// What [`super::GraphicsDevice::display_serial_at`] answers for this display: 0 while it
+    /// shows the scanout (or nothing) with its panel on, else a number of the presents shown and
+    /// of the panel's state, never 0. With the panel off a read is black whatever the guest
+    /// shows, so the number holds until a present or the panel's wake.
+    pub(crate) fn serial(&self) -> u64 {
+        let asleep = self.shown.asleep();
+        if !asleep && !self.presented.shows_surface() {
+            return 0;
+        }
+        (self.presented.shows() << 1 | u64::from(asleep))
+            .wrapping_add(1)
+            .max(1)
+    }
+
     /// Reads of the display `self` reads, at `screen`'s mode: the Vulkan platform's tests' read at
     /// the size of a window, which a device without one does not have.
     #[cfg(test)]

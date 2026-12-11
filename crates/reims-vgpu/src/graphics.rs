@@ -57,7 +57,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use metal2vulkan_runtime::host_time;
@@ -1720,6 +1720,21 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         })
     }
 
+    /// A number that changes whenever what [`Self::read_display_at`] of display `display` reads
+    /// may have changed (WSM), for a host that reads the display many times a second to skip the
+    /// reads that would find the frame it has: each read is a draw on the GPU and a read-back of
+    /// the whole frame. It moves at each present the display shows (a new surface, the surface
+    /// kept with another colour), at the device's reset and as the panel goes off or on. 0 says
+    /// the display's changes are not counted, and each read may differ: while it shows the
+    /// guest's scanout, which the guest writes with no word to the device, and for a display at
+    /// or past the device's count. A host takes the number before its read, and reads again once
+    /// the number is another, or 0: a present shown while the read ran is then read once more,
+    /// never missed. The display's mode is not counted: a host reads now and then whatever the
+    /// number. Waits for nothing but a lock a present's show holds for a swap.
+    pub fn display_serial_at(&self, display: u32) -> u64 {
+        entry::run(|_| (self.reads.get(display as usize)).map_or(0, |read| read.serial()))
+    }
+
     /// How many displays the device has: 1 to `RGFX_DISPLAYS_MAX`
     /// ([`GraphicsConfig::display_count`]).
     pub fn display_count(&self) -> u32 {
@@ -2760,6 +2775,9 @@ pub(crate) struct Presented<P: Platform> {
     /// The display's colour (`color`), and how many times a present or the reset changed it,
     /// which the sink's buffers of it are named by.
     color: Mutex<(u64, Arc<DisplayColor>)>,
+    /// How many times a present or the reset changed what the display shows (WSM): moved on once
+    /// the change is made, so a host's read that began after it shows it ([`Self::shows`]).
+    shows: AtomicU64,
 }
 
 /// For the tests: the timing lines' clock stays at 0.
@@ -2786,6 +2804,7 @@ impl<P: Platform> Presented<P> {
             formats: Mutex::new(None),
             answers: PresentAnswers::new(now),
             color: Mutex::new((0, Arc::default())),
+            shows: AtomicU64::new(0),
         }
     }
 
@@ -2897,6 +2916,9 @@ impl<P: Platform> Presented<P> {
             Shows::Kept => None,
             Shows::Surface(id, texture) => self.swap(id, texture),
         };
+        // After the colour and the texture are the present's: a read that takes this count shows
+        // them.
+        self.shows.fetch_add(1, Ordering::AcqRel);
         let window = self.window.lock().clone();
         match window {
             Some(window) => {
@@ -2988,10 +3010,17 @@ impl<P: Platform> Presented<P> {
             );
         }
         drop(hold);
+        self.shows.fetch_add(1, Ordering::AcqRel);
         let window = self.window.lock().clone();
         if let Some(window) = window {
             window.new_frame();
         }
+    }
+
+    /// How many presents and resets have changed what the display shows ([`Self::show`], which
+    /// every present goes through, one that keeps the surface and changes the colour too).
+    pub(crate) fn shows(&self) -> u64 {
+        self.shows.load(Ordering::Acquire)
     }
 
     /// The window draws the latest present: the presents shown after it are answered once the

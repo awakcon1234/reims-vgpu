@@ -14939,6 +14939,72 @@ fn a_read_of_the_display_is_black_while_its_panel_is_off() {
     assert!(quiet(&guest), "a read told the guest something");
 }
 
+/// The display's serial (`display_serial_at`, WSM) is 0 while the display shows nothing or the
+/// scanout, whose writes the device is not told of. From the first present it is another number
+/// after each present, the same surface's too, and after the panel goes off or on; a read of the
+/// display leaves it. A display past the count answers 0, and so does the device after its
+/// reset, which shows the scanout again
+#[test]
+fn the_display_s_serial_moves_at_each_present_and_with_the_panel() {
+    let raised = Arc::new(AtomicU32::new(0));
+    let (device, platform) = headless_on(&raised);
+    platform.world().set_auto_complete(Some(CompleteOn::Thread));
+    let mut dst = vec![7u8; 1920 * 1080 * 4];
+    let (mut guest, _ring) = surface_and_queue(&device);
+    assert_eq!(device.display_serial_at(0), 0, "nothing shown");
+    assert_eq!(
+        answered(&device, &mut guest, set_scanout(64, 32, 256)),
+        RGFX_STATUS_OK
+    );
+    assert_eq!(device.display_serial_at(0), 0, "the scanout shown");
+
+    let mut seen = Vec::new();
+    let mut moved = |device: &GraphicsDevice<FakePlatform>, what: &str| {
+        let serial = device.display_serial_at(0);
+        assert_ne!(serial, 0, "{what}: not counted");
+        assert!(!seen.contains(&serial), "{what}: the serial {serial} again");
+        seen.push(serial);
+        serial
+    };
+    assert_eq!(
+        answered(&device, &mut guest, present_surface(0x77)),
+        RGFX_STATUS_OK
+    );
+    let first = moved(&device, "the first present");
+    assert_eq!(device.read_display(&mut dst), ((1920, 1080), Ok(())));
+    assert_eq!(device.display_serial_at(0), first, "a read moved it");
+    assert_eq!(device.display_serial_at(0), first, "an ask moved it");
+
+    assert_eq!(
+        answered(&device, &mut guest, present_surface(0x77)),
+        RGFX_STATUS_OK
+    );
+    moved(&device, "a present of the same surface");
+    assert_eq!(
+        answered(&device, &mut guest, display_power(0)),
+        RGFX_STATUS_OK
+    );
+    let off = moved(&device, "the panel off");
+    assert_eq!(device.read_display(&mut dst), ((1920, 1080), Ok(())));
+    assert_eq!(device.display_serial_at(0), off, "a read moved it");
+    assert_eq!(
+        answered(&device, &mut guest, present_surface(0x77)),
+        RGFX_STATUS_OK
+    );
+    moved(&device, "a present while the panel is off");
+    assert_eq!(
+        answered(&device, &mut guest, display_power(1)),
+        RGFX_STATUS_OK
+    );
+    moved(&device, "the panel on");
+
+    assert_eq!(device.display_serial_at(1), 0, "a display past the count");
+    // The reset is carried out on the control thread.
+    device.reset();
+    eventually(|| device.display_serial_at(0) == 0);
+    assert_eq!(device.display_serial_at(0), 0, "the scanout again at reset");
+}
+
 /// On the Vulkan platform, the read gives the guest's pixels: a scanout of the display's mode
 /// reads as the guest wrote it, B, G, R and A, pixel for pixel. A smaller scanout, a smaller
 /// mode's, is drawn scaled over the whole read: each of the read's corners is the scanout's corner
